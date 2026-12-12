@@ -1,5 +1,81 @@
-
 export type UserRole = 'Civil Engineer' | 'Contractor' | 'Student' | 'Admin';
+
+export type DrawingUnit = 'mm' | 'cm' | 'm' | 'ft' | 'inch' | 'unknown';
+
+export type ElementClassification =
+  | 'wall'
+  | 'column'
+  | 'slab'
+  | 'beam'
+  | 'footing'
+  | 'opening'
+  | 'ignore'
+  | 'unknown';
+
+// ============================================================
+// AUTH & WORKSPACE TYPES
+// ============================================================
+
+export interface AuthUser {
+  uid: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  orgId: string;
+  authMode: 'firebase' | 'local';
+}
+
+export interface RateCardItem {
+  category: string;
+  unit: string;
+  rate: number;
+  notes?: string;
+}
+
+export interface RateCard {
+  id: string;
+  name: string;
+  region: string;
+  currencySymbol: string;
+  rates: Record<string, RateCardItem>;
+  updatedAt?: Date;
+}
+
+// ============================================================
+// CALCULATION & AUDIT TYPES
+// ============================================================
+
+/** A single step in a calculation derivation chain */
+export interface DerivationStep {
+  description: string;
+  formula: string;
+  inputs: Record<string, number | string>;
+  result: number;
+  unit: string;
+  sourceRef?: string;
+}
+
+/** Full derivation for an auditable quantity */
+export interface CalculationDerivation {
+  steps: DerivationStep[];
+  finalQuantity: number;
+  finalUnit: string;
+  method: 'geometric-measured' | 'rule-of-thumb' | 'ai-estimated' | 'manual-entry';
+  confidenceBasis: string;
+}
+
+/** Uncertainty band for a quantity */
+export interface UncertaintyBand {
+  low: number;
+  expected: number;
+  high: number;
+  confidencePercent: number;
+  reason: string;
+}
+
+// ============================================================
+// BOQ, STEEL & ERROR TYPES
+// ============================================================
 
 export interface BOQItem {
   id: string;
@@ -12,6 +88,16 @@ export interface BOQItem {
   confidence: number;
   reasoning: string;
   uncertaintyReason?: string;
+  dataSource: 'measured' | 'ai-estimated' | 'rule-of-thumb' | 'manual' | 'demo';
+  derivation?: CalculationDerivation;
+  uncertainty?: UncertaintyBand;
+  wasteFactor?: number;
+  quantityWithWaste?: number;
+  /** Geometry traceability links for highlighting in CADViewer */
+  linkedPolygonIds?: string[];
+  linkedLineIds?: string[];
+  linkedCircleIds?: string[];
+  rateSource?: string;
 }
 
 export interface DesignError {
@@ -20,6 +106,181 @@ export interface DesignError {
   location: string;
   issue: string;
   recommendation: string;
+  detectedBy: 'geometric-check' | 'ai-analysis' | 'code-compliance' | 'demo';
+  linkedEntityIds?: string[];
+}
+
+export interface SteelDetail {
+  id: string;
+  barMark: string;
+  elementType?: 'Footing' | 'Column' | 'Beam' | 'Slab' | 'General';
+  diameter: number;
+  spacing: number;
+  cuttingLengthM?: number;
+  barCount?: number;
+  shape: string;
+  totalWeight: number;
+  dataSource?: 'measured' | 'rule-of-thumb' | 'manual' | 'demo';
+  reasoning?: string;
+  linkedPolygonIds?: string[];
+}
+
+// ============================================================
+// CAD / GEOMETRY TYPES
+// ============================================================
+
+export interface Point2D {
+  x: number;
+  y: number;
+}
+
+export interface ExtractedPolygon {
+  id: string;
+  layer: string;
+  points: Point2D[];
+  isClosed: boolean;
+  area: number;
+  perimeter: number;
+  centroid: Point2D;
+  classification?: ElementClassification;
+  sourceBlock?: string;
+  tag?: string;
+}
+
+export interface ExtractedLine {
+  id: string;
+  layer: string;
+  start: Point2D;
+  end: Point2D;
+  length: number;
+  sourceBlock?: string;
+}
+
+export interface ExtractedCircle {
+  id: string;
+  layer: string;
+  center: Point2D;
+  radius: number;
+  area: number;
+  classification?: ElementClassification;
+  sourceBlock?: string;
+}
+
+export interface ExtractedDimension {
+  id: string;
+  layer: string;
+  text: string;
+  value: number;
+  unit: string;
+  position: Point2D;
+}
+
+export interface ExtractedText {
+  id: string;
+  layer: string;
+  text: string;
+  position: Point2D;
+  height?: number;
+  sourceBlock?: string;
+}
+
+export interface LayerStat {
+  layer: string;
+  polygonCount: number;
+  lineCount: number;
+  circleCount: number;
+  textCount: number;
+  sampleTags: string[];
+}
+
+export interface CADLayerMapping {
+  layer: string;
+  elementType: ElementClassification;
+  thicknessM?: number;
+  depthM?: number;
+  confidence: number;
+  source: 'heuristic' | 'ai' | 'user';
+  reasoning?: string;
+}
+
+export interface ExtractedGeometry {
+  polygons: ExtractedPolygon[];
+  lines: ExtractedLine[];
+  circles: ExtractedCircle[];
+  dimensions: ExtractedDimension[];
+  texts: ExtractedText[];
+  layers: string[];
+  layerStats?: LayerStat[];
+  detectedUnit: DrawingUnit;
+  unitSource?: 'dxf-header' | 'dimensions' | 'user-override' | 'heuristic';
+  unitConfidence?: number;
+  scaleToMeters: number;
+  /** Optional rendered background image data URL (e.g., from PDF page) */
+  previewImageDataUrl?: string;
+  /** Real-world width/height in drawing coordinates if from PDF */
+  sourceFormat?: 'dxf' | 'dwg' | 'pdf-vector' | 'pdf-raster' | 'image';
+  stats: {
+    totalEntities: number;
+    blocksExpanded: number;
+    totalPolygons: number;
+    totalLines: number;
+    totalCircles: number;
+    totalTexts: number;
+    boundingBox: { minX: number; minY: number; maxX: number; maxY: number };
+  };
+}
+
+// ============================================================
+// PROJECT, REVISIONS & SIMULATIONS
+// ============================================================
+
+export interface DrawingFile {
+  id: string;
+  filename: string;
+  fileType: 'dxf' | 'dwg' | 'pdf' | 'image';
+  fileSizeBytes?: number;
+  uploadedAt: Date;
+  storagePath?: string;
+  extractedGeometry?: ExtractedGeometry;
+}
+
+export interface ProjectRevision {
+  id: string;
+  versionLabel: string;
+  filename: string;
+  fileType: 'dxf' | 'dwg' | 'pdf' | 'image';
+  createdAt: Date;
+  analysisMode: 'dxf-deterministic' | 'dxf-hybrid-ai' | 'pdf-vector' | 'image-calibrated-ai' | 'demo';
+  geometry?: ExtractedGeometry;
+  layerMappings?: Record<string, CADLayerMapping>;
+  boq: BOQItem[];
+  steelDetails: SteelDetail[];
+  errors: DesignError[];
+  totalCost: number;
+  storagePath?: string;
+}
+
+export interface RevisionDiffSummary {
+  fromVersion: string;
+  toVersion: string;
+  deltaTotalCost: number;
+  categoryDeltas: {
+    category: string;
+    unit: string;
+    fromQty: number;
+    toQty: number;
+    deltaQty: number;
+    fromCost: number;
+    toCost: number;
+    deltaCost: number;
+  }[];
+  geometryChanges: {
+    polygonsDelta: number;
+    linesDelta: number;
+    circlesDelta: number;
+    addedLayers: string[];
+    removedLayers: string[];
+  };
 }
 
 export interface Project {
@@ -28,13 +289,32 @@ export interface Project {
   location: string;
   buildingType: string;
   floors: number;
+  floorHeight?: number;
+  excavationDepth?: number;
+  workingSpace?: number;
+  slabThickness?: number;
+  wallThickness?: number;
   budget: number;
+  currencySymbol?: string;
+  rateCardId?: string;
   timeline: string;
-  status: 'Draft' | 'Analyzed' | 'Confirmed';
+  status: 'Draft' | 'Analyzing' | 'Analyzed' | 'Confirmed' | 'Error';
   createdAt: Date;
   drawingUrl?: string;
   boq?: BOQItem[];
+  steelDetails?: SteelDetail[];
   errors?: DesignError[];
+  drawings?: DrawingFile[];
+  revisions?: ProjectRevision[];
+  activeRevisionId?: string;
+  chatHistory?: ChatMessage[];
+  layerMappings?: Record<string, CADLayerMapping>;
+  entityOverrides?: Record<string, ElementClassification>;
+  unitOverride?: Exclude<DrawingUnit, 'unknown'>;
+  analysisMode?: 'dxf-deterministic' | 'dxf-hybrid-ai' | 'pdf-vector' | 'image-calibrated-ai' | 'demo';
+  lastAnalyzedAt?: Date;
+  lastError?: string;
+  isDemoData: boolean;
 }
 
 export interface ProjectTemplate {
@@ -46,10 +326,36 @@ export interface ProjectTemplate {
   baseBoq: Partial<BOQItem>[];
 }
 
+export interface WhatIfPatch {
+  summary: string;
+  floors?: number;
+  floorHeightM?: number;
+  slabThicknessM?: number;
+  wallThicknessM?: number;
+  excavationDepthM?: number;
+  footingDepthM?: number;
+  steelKgPerM3Multiplier?: number;
+  concreteRateMultiplier?: number;
+  masonryRateMultiplier?: number;
+  steelRateMultiplier?: number;
+}
+
 export interface SimulationResult {
   deltaCost: number;
+  beforeTotal?: number;
+  afterTotal?: number;
   deltaQuantities: { [key: string]: number };
+  deltaItems?: {
+    category: string;
+    unit: string;
+    beforeQty: number;
+    afterQty: number;
+    deltaQty: number;
+    deltaCost: number;
+  }[];
   impactSummary: string;
+  method?: 'deterministic' | 'ai-assisted';
+  appliedPatch?: WhatIfPatch;
 }
 
 export interface ChatMessage {
@@ -57,31 +363,5 @@ export interface ChatMessage {
   content: string;
   timestamp: Date;
   persona?: 'Senior Site Engineer' | 'Quantity Surveyor' | 'Consultant';
-}
-
-export interface SteelDetail {
-  id: string;
-  barMark: string;
-  diameter: number;
-  spacing: number;
-  shape: string;
-  totalWeight: number;
-}
-
-export interface MarketRate {
-  id: string;
-  material: string;
-  category: string;
-  unit: string;
-  rates: Record<string, number>;
-  lastUpdated: string;
-  source: string;
-}
-
-export interface LearningTip {
-  category: string;
-  title: string;
-  explanation: string;
-  formula?: string;
-  proTip?: string;
+  error?: boolean;
 }

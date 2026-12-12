@@ -1,58 +1,165 @@
-
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { Layout } from './components/Layout';
 import { Dashboard } from './components/Dashboard';
 import { ProjectDetails } from './components/ProjectDetails';
 import { MentorBot } from './components/MentorBot';
-import { Login } from './components/Login';
-import { Project, UserRole, ProjectTemplate } from './types';
-import { MOCK_PROJECTS, MOCK_TEMPLATES } from './constants';
-import { Settings, ShieldCheck, Users, BarChart3 } from 'lucide-react';
+import { Settings } from './components/Settings';
+import { AuthUser, Project, UserRole, ProjectTemplate, RateCard } from './types';
+import { DEFAULT_RATE_CARDS, MOCK_PROJECTS, MOCK_TEMPLATES } from './constants';
+import {
+  AppSettings,
+  deleteProjectRecord,
+  loadProjectsForUser,
+  loadRateCards,
+  loadSettings,
+  loadTemplates,
+  saveProjectRecord,
+  saveProjectsMetaLocal,
+  saveRateCards,
+  saveSettings,
+  saveTemplates,
+  uploadDrawingToCloud,
+} from './services/storage';
+import { signOutUser, subscribeAuth, updateUserRole } from './services/auth';
 
 const App: React.FC = () => {
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const [activeTab, setActiveTab] = useState('dashboard');
-  const [selectedProject, setSelectedProject] = useState<Project | null>(null);
-  const [userRole, setUserRole] = useState<UserRole>('Civil Engineer');
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+
   const [projects, setProjects] = useState<Project[]>(MOCK_PROJECTS);
-  const [templates, setTemplates] = useState<ProjectTemplate[]>(MOCK_TEMPLATES);
+  const [templates, setTemplates] = useState<ProjectTemplate[]>(() => loadTemplates() || MOCK_TEMPLATES);
+  const [rateCards, setRateCards] = useState<RateCard[]>(() => loadRateCards() || DEFAULT_RATE_CARDS);
+  const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
 
-  const handleLogin = (role: string) => {
-    setUserRole(role as UserRole);
-    setIsAuthenticated(true);
-  };
+  useEffect(() => {
+    const unsub = subscribeAuth((authUser) => {
+      setUser(authUser);
+      setAuthReady(true);
+    });
+    return unsub;
+  }, []);
 
-  const handleLogout = () => {
-    setIsAuthenticated(false);
-    setSelectedProject(null);
+  useEffect(() => {
+    if (!user) return;
+    loadProjectsForUser(user).then((loaded) => {
+      if (loaded && loaded.length > 0) {
+        setProjects(loaded);
+      } else {
+        setProjects(MOCK_PROJECTS);
+      }
+    });
+  }, [user]);
+
+  useEffect(() => {
+    saveTemplates(templates);
+  }, [templates]);
+
+  useEffect(() => {
+    saveRateCards(rateCards);
+  }, [rateCards]);
+
+  useEffect(() => {
+    saveSettings(settings);
+  }, [settings]);
+
+  const selectedProject = projects.find((p) => p.id === selectedProjectId) || null;
+
+  const handleLogout = async () => {
+    await signOutUser();
+    setUser(null);
+    setSelectedProjectId(null);
     setActiveTab('dashboard');
   };
 
-  const handleProjectSelect = (projectId: string) => {
-    const prj = projects.find(p => p.id === projectId);
-    if (prj) {
-      setSelectedProject(prj);
-      setActiveTab('project-view');
-    }
+  const handleRoleChange = async (nextRole: UserRole) => {
+    if (!user) return;
+    const updated = await updateUserRole(user, nextRole);
+    setUser(updated);
   };
 
-  const addProject = (newProject: Project) => {
-    setProjects(prev => [newProject, ...prev]);
-  };
+  const handleProjectSelect = useCallback((projectId: string) => {
+    setSelectedProjectId(projectId);
+    setActiveTab('project-view');
+  }, []);
 
-  const updateProject = (updatedProject: Project) => {
-    setProjects(prev => prev.map(p => p.id === updatedProject.id ? updatedProject : p));
-    if (selectedProject?.id === updatedProject.id) {
-      setSelectedProject(updatedProject);
-    }
-  };
+  const addProject = useCallback(
+    (newProject: Project) => {
+      setProjects((prev) => {
+        const next = [newProject, ...prev];
+        saveProjectsMetaLocal(next);
+        return next;
+      });
+      saveProjectRecord(user, newProject);
+    },
+    [user],
+  );
 
-  const addTemplate = (template: ProjectTemplate) => {
-    setTemplates(prev => [template, ...prev]);
-  };
+  const updateProject = useCallback(
+    (updatedProject: Project) => {
+      setProjects((prev) => {
+        const next = prev.map((p) => (p.id === updatedProject.id ? updatedProject : p));
+        saveProjectsMetaLocal(next);
+        return next;
+      });
+      saveProjectRecord(user, updatedProject);
+    },
+    [user],
+  );
 
-  if (!isAuthenticated) {
-    return <Login onLogin={handleLogin} />;
+  const deleteProject = useCallback(
+    (projectId: string) => {
+      setProjects((prev) => {
+        const next = prev.filter((p) => p.id !== projectId);
+        saveProjectsMetaLocal(next);
+        return next;
+      });
+      deleteProjectRecord(user, projectId);
+      if (selectedProjectId === projectId) {
+        setSelectedProjectId(null);
+        setActiveTab('dashboard');
+      }
+    },
+    [user, selectedProjectId],
+  );
+
+  const addTemplate = useCallback((template: ProjectTemplate) => {
+    setTemplates((prev) => [template, ...prev]);
+  }, []);
+
+  const handleUploadFileToCloud = useCallback(
+    async (projectId: string, revisionId: string, file: File) => {
+      if (!user) return {};
+      return uploadDrawingToCloud(user, projectId, revisionId, file);
+    },
+    [user],
+  );
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-slate-900 flex items-center justify-center">
+        <div className="w-8 h-8 border-2 border-white/20 border-t-white rounded-full animate-spin" />
+      </div>
+    );
+  }
+
+  if (!user) {
+    const Login = React.lazy(() => import('./components/Login').then((m) => ({ default: m.Login })));
+    return (
+      <ErrorBoundary fallbackTitle="Login failed to load">
+        <React.Suspense
+          fallback={
+            <div className="min-h-screen bg-slate-900 flex items-center justify-center">
+              <div className="w-8 h-8 border-2 border-white/20 border-t-white rounded-full animate-spin" />
+            </div>
+          }
+        >
+          <Login onLogin={setUser} />
+        </React.Suspense>
+      </ErrorBoundary>
+    );
   }
 
   const renderContent = () => {
@@ -60,106 +167,71 @@ const App: React.FC = () => {
       case 'dashboard':
       case 'projects':
         return (
-          <Dashboard 
-            projects={projects} 
+          <Dashboard
+            projects={projects}
             templates={templates}
+            rateCards={rateCards}
+            defaultCurrency={settings.currencySymbol}
+            defaultRateCardId={settings.activeRateCardId}
             onSelectProject={handleProjectSelect}
-            userRole={userRole}
+            userRole={user.role}
             addProject={addProject}
+            deleteProject={deleteProject}
             addTemplate={addTemplate}
           />
         );
       case 'project-view':
         return selectedProject ? (
-          <ProjectDetails 
-            project={selectedProject} 
-            onBack={() => setActiveTab('dashboard')} 
-            userRole={userRole}
+          <ProjectDetails
+            project={selectedProject}
+            onBack={() => setActiveTab('dashboard')}
+            userRole={user.role}
+            rateCards={rateCards}
             updateProject={updateProject}
+            onUploadFileToCloud={user.authMode === 'firebase' ? handleUploadFileToCloud : undefined}
           />
         ) : (
           <div className="p-16 text-center">
             <p className="text-slate-400 font-bold uppercase tracking-widest">No project selected</p>
-            <button 
-              onClick={() => setActiveTab('dashboard')}
-              className="mt-4 text-indigo-600 font-black text-sm"
-            >
+            <button onClick={() => setActiveTab('dashboard')} className="mt-4 text-indigo-600 font-black text-sm">
               Back to Dashboard
             </button>
           </div>
         );
       case 'mentorship':
-        return <MentorBot userRole={userRole} />;
-      case 'admin':
-        return userRole === 'Admin' ? (
-          <div className="p-8 max-w-5xl mx-auto space-y-8">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-              {[
-                { label: 'Total Users', value: '1,482', icon: <Users size={24} className="text-rose-500" />, sub: '+12 this week' },
-                { label: 'Active Projects', value: '247', icon: <BarChart3 size={24} className="text-rose-500" />, sub: '38 pending review' },
-                { label: 'AI API Calls', value: '84.2K', icon: <ShieldCheck size={24} className="text-rose-500" />, sub: 'Last 30 days' },
-              ].map((s, i) => (
-                <div key={i} className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
-                  <div className="flex justify-between items-start mb-4">
-                    <div className="p-2.5 bg-rose-50 rounded-xl">{s.icon}</div>
-                    <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{s.sub}</span>
-                  </div>
-                  <p className="text-xs font-bold text-slate-400 uppercase tracking-widest">{s.label}</p>
-                  <h3 className="text-3xl font-black text-slate-900 mt-1">{s.value}</h3>
-                </div>
-              ))}
-            </div>
-            <div className="bg-white rounded-2xl border border-slate-200 p-8">
-              <h3 className="text-lg font-black text-slate-800 mb-6">User Role Distribution</h3>
-              <div className="space-y-4">
-                {[
-                  { role: 'Civil Engineer', count: 620, color: 'indigo', pct: 42 },
-                  { role: 'Contractor', count: 410, color: 'amber', pct: 28 },
-                  { role: 'Student', count: 380, color: 'emerald', pct: 26 },
-                  { role: 'Admin', count: 72, color: 'rose', pct: 4 },
-                ].map(r => (
-                  <div key={r.role}>
-                    <div className="flex justify-between text-xs font-bold text-slate-600 mb-1">
-                      <span>{r.role}</span><span>{r.count} users ({r.pct}%)</span>
-                    </div>
-                    <div className="h-2.5 bg-slate-100 rounded-full overflow-hidden">
-                      <div className={`h-full bg-${r.color}-500 rounded-full`} style={{ width: `${r.pct}%` }} />
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        ) : (
-          <div className="p-16 flex flex-col items-center justify-center text-slate-400">
-            <ShieldCheck size={48} className="mb-4 text-slate-300" />
-            <p className="font-black uppercase tracking-widest text-xs">Admin Access Required</p>
-          </div>
+        return <MentorBot userRole={user.role} projects={projects} activeProject={selectedProject} />;
+      case 'settings':
+        return (
+          <Settings
+            settings={settings}
+            onUpdateSettings={setSettings}
+            rateCards={rateCards}
+            onUpdateRateCards={setRateCards}
+            user={user}
+            onResetWorkspace={() => {
+              setProjects(MOCK_PROJECTS);
+              setRateCards(DEFAULT_RATE_CARDS);
+              setTemplates(MOCK_TEMPLATES);
+            }}
+          />
         );
       default:
-        return (
-          <div className="p-16 flex flex-col items-center justify-center text-slate-400 space-y-4">
-             <div className="w-20 h-20 bg-slate-100 rounded-[2rem] flex items-center justify-center text-slate-300">
-                <Settings size={40} />
-             </div>
-             <p className="font-black uppercase tracking-[0.3em] text-xs">Section Coming Soon</p>
-          </div>
-        );
+        return null;
     }
   };
 
   return (
-    <Layout 
-      activeTab={activeTab} 
-      onTabChange={setActiveTab}
-      userRole={userRole}
-      setUserRole={setUserRole}
-      onLogout={handleLogout}
-    >
-      <div>
-        {renderContent()}
-      </div>
-    </Layout>
+    <ErrorBoundary fallbackTitle="Application error">
+      <Layout
+        activeTab={activeTab}
+        onTabChange={setActiveTab}
+        user={user}
+        onRoleChange={handleRoleChange}
+        onLogout={handleLogout}
+      >
+        <ErrorBoundary fallbackTitle="Page rendering error">{renderContent()}</ErrorBoundary>
+      </Layout>
+    </ErrorBoundary>
   );
 };
 

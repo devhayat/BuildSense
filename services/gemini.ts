@@ -1,24 +1,33 @@
+/**
+ * BuildSense Frontend AI Client
+ *
+ * Calls our authenticated backend proxy (/api/ai/*) rather than embedding
+ * GEMINI_API_KEY in browser JavaScript. Throws clear errors instead of silently
+ * falling back to fake numbers.
+ */
 
-import { GoogleGenAI, Type, GenerateContentResponse, Modality } from "@google/genai";
-import { BOQItem, DesignError, SimulationResult, ChatMessage } from "../types";
+import { BOQItem, CADLayerMapping, ChatMessage, DesignError, LayerStat, WhatIfPatch } from '../types';
 
-/* Lazy initialization — avoids crash at module load time if API key is missing */
-let _ai: GoogleGenAI | null = null;
-function getAI(): GoogleGenAI {
-  if (!_ai) {
-    const apiKey = process.env.API_KEY || process.env.GEMINI_API_KEY || '';
-    if (!apiKey) {
-      throw new Error('Gemini API key not set. Please add GEMINI_API_KEY to your .env file.');
+async function postJson<T>(url: string, body: unknown): Promise<T> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+  if (!res.ok) {
+    let detail = `Request failed (${res.status})`;
+    try {
+      const errData = await res.json();
+      detail = errData.detail || errData.error || detail;
+    } catch {
+      // ignore parse errors
     }
-    _ai = new GoogleGenAI({ apiKey });
+    throw new Error(detail);
   }
-  return _ai;
+  return res.json() as Promise<T>;
 }
 
-/**
- * Decodes base64 string to Uint8Array.
- * Manual implementation required by Gemini SDK guidelines.
- */
 export function decodeBase64(base64: string): Uint8Array {
   const binaryString = atob(base64);
   const len = binaryString.length;
@@ -29,9 +38,6 @@ export function decodeBase64(base64: string): Uint8Array {
   return bytes;
 }
 
-/**
- * Decodes raw PCM audio data into an AudioBuffer.
- */
 export async function decodeAudioData(
   data: Uint8Array,
   ctx: AudioContext,
@@ -51,153 +57,61 @@ export async function decodeAudioData(
   return buffer;
 }
 
-/**
- * Builds a human-readable market rates string for the AI prompt.
- */
-export function buildMarketRatesPrompt(rates: Array<{material: string; unit: string; rate: number}>): string {
-  return rates.map(r => `        - ${r.material}: ${r.rate} per ${r.unit}`).join('\n');
-}
-
 export const geminiService = {
-  /**
-   * Generates a BOQ and detects errors from a drawing image
-   * Enhanced to focus on Machine Understanding of structural elements.
-   * Now accepts optional regional market rates for accurate pricing.
-   */
-  async analyzeDrawing(imageData: string, projectContext: string, marketRatesContext?: string): Promise<{ boq: BOQItem[], errors: DesignError[] }> {
-    const ratesInstruction = marketRatesContext
-      ? `
-     4. PRICING INSTRUCTION (CRITICAL):
-        - Use the following REGIONAL MARKET RATES for pricing each BOQ item.
-        - These are verified rates from CPWD DSR and industry sources. Use them as the "rate" field.
-        - Calculate "total" as quantity × rate.
-        - If an item does not have a matching rate below, estimate based on the closest category.
-        - REGIONAL RATES:
-${marketRatesContext}
-`
-      : '';
-
-    const prompt = `Act as a Senior Structural Engineer and AI Vision Specialist. 
-     Analyze this structural CAD drawing for a ${projectContext}.
-     
-     1. MACHINE UNDERSTANDING PHASE:
-        - Detect drawing units (mm/m/ft) and scale (e.g., 1:100).
-        - Identify vector layers (Structural, Architectural, BBS).
-        - Detect specific elements: Walls, Slabs, Beams, Columns, Footings.
-        - Separate floor-wise layouts if multiple are present.
-     
-     2. AUTOMATIC BOQ & QUANTITY TAKEOFF:
-        - Calculate exact quantities for: 
-          * Excavation volume (m3)
-          * Concrete volume for Footings, Columns, Beams, and Slabs (m3)
-          * Steel estimation based on structural density (MT)
-          * Brickwork/Masonry (m2/m3)
-          * Plaster area and Flooring area (m2)
-     
-     3. DESIGN ERROR DETECTION:
-        - Check for structural inconsistencies (e.g., beam span issues, missing column supports).
-     ${ratesInstruction}
-     Return the data in the following JSON format.`;
-
-    const response = await getAI().models.generateContent({
-      model: 'gemini-3-pro-preview',
-      contents: {
-        parts: [
-          { inlineData: { data: imageData, mimeType: 'image/jpeg' } },
-          { text: prompt }
-        ]
-      },
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            boq: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  id: { type: Type.STRING },
-                  category: { type: Type.STRING },
-                  description: { type: Type.STRING },
-                  quantity: { type: Type.NUMBER },
-                  unit: { type: Type.STRING },
-                  rate: { type: Type.NUMBER },
-                  total: { type: Type.NUMBER },
-                  confidence: { type: Type.NUMBER },
-                  reasoning: { type: Type.STRING }
-                },
-                required: ['id', 'category', 'description', 'quantity', 'unit', 'rate', 'total', 'confidence', 'reasoning']
-              }
-            },
-            errors: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  id: { type: Type.STRING },
-                  severity: { type: Type.STRING, description: 'Critical, Warning, or Info' },
-                  location: { type: Type.STRING },
-                  issue: { type: Type.STRING },
-                  recommendation: { type: Type.STRING }
-                },
-                required: ['id', 'severity', 'location', 'issue', 'recommendation']
-              }
-            }
-          },
-          required: ['boq', 'errors']
-        }
-      }
-    });
-
-    try {
-      const text = response.text;
-      return JSON.parse(text || "{}");
-    } catch (e) {
-      console.error("Failed to parse Gemini response:", e);
-      return { boq: [], errors: [] };
-    }
+  async classifyLayers(params: {
+    layers: string[];
+    layerStats: LayerStat[];
+    sampleTexts: string[];
+    buildingType: string;
+  }): Promise<Record<string, CADLayerMapping>> {
+    const data = await postJson<{ mappings: Record<string, CADLayerMapping> }>(
+      '/api/ai/classify-layers',
+      params,
+    );
+    return data.mappings || {};
   },
 
-  async simulateWhatIf(query: string, currentBOQ: BOQItem[]): Promise<SimulationResult> {
-    const prompt = `Current BOQ: ${JSON.stringify(currentBOQ)}. User Question: "${query}". Recalculate cost/quantity impacts.`;
-    const response = await getAI().models.generateContent({
-      model: 'gemini-2.0-flash',
-      contents: prompt,
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            deltaCost: { type: Type.NUMBER },
-            deltaQuantities: { type: Type.OBJECT },
-            impactSummary: { type: Type.STRING }
-          },
-          required: ['deltaCost', 'impactSummary']
-        }
-      }
+  async parseWhatIfQuery(
+    query: string,
+    projectContext: {
+      buildingType: string;
+      floors: number;
+      floorHeight: number;
+      slabThickness: number;
+      wallThickness: number;
+      excavationDepth: number;
+    },
+  ): Promise<WhatIfPatch> {
+    return postJson<WhatIfPatch>('/api/ai/what-if-parse', {
+      query,
+      projectContext,
     });
-    return JSON.parse(response.text || "{}");
   },
 
-  async getMentorResponse(history: ChatMessage[], persona: string): Promise<string> {
-    const response = await getAI().models.generateContent({
-      model: 'gemini-2.0-flash',
-      contents: history.map(h => `${h.role === 'user' ? 'User' : 'Assistant'}: ${h.content}`).join('\n'),
-      config: { systemInstruction: `You are a ${persona}. Provide technical civil engineering advice.` }
+  async analyzeRasterDrawing(params: {
+    imageData: string;
+    mimeType: string;
+    projectContext: string;
+    calibratedScaleNote?: string;
+  }): Promise<{ boq: BOQItem[]; errors: DesignError[] }> {
+    return postJson<{ boq: BOQItem[]; errors: DesignError[] }>('/api/ai/analyze-image', params);
+  },
+
+  async getMentorResponse(
+    history: ChatMessage[],
+    persona: string,
+    projectContext?: Record<string, unknown>,
+  ): Promise<string> {
+    const data = await postJson<{ reply: string }>('/api/ai/mentor', {
+      history: history.map((h) => ({ role: h.role, content: h.content })),
+      persona,
+      projectContext,
     });
-    return response.text || "I'm sorry, I couldn't process that.";
+    return data.reply;
   },
 
   async generateSpeech(text: string): Promise<string> {
-    const response = await getAI().models.generateContent({
-      model: "gemini-2.5-flash-preview-tts",
-      contents: [{ parts: [{ text: `Speak clearly: ${text}` }] }],
-      config: {
-        responseModalities: [Modality.AUDIO],
-        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } } }
-      }
-    });
-    return response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data || "";
-  }
+    const data = await postJson<{ audioBase64: string }>('/api/ai/speech', { text });
+    return data.audioBase64 || '';
+  },
 };

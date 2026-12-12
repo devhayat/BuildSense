@@ -1,0 +1,239 @@
+import { describe, expect, it } from 'vitest';
+import { parseDXF, parseDimensionValue } from '../services/dxfParser';
+import { buildSampleResidentialDXF } from '../services/sampleDxf';
+import {
+  applyWhatIfPatch,
+  classifyPolygon,
+  diffRevisions,
+  extractWallsFromLines,
+  generateFullTakeoff,
+} from '../services/calculationEngine';
+import { DEFAULT_RATE_CARDS } from '../constants';
+import { ExtractedGeometry, ProjectRevision } from '../types';
+
+describe('DXF Parser & Deterministic Calculation Engine', () => {
+  it('parses feet-inches and explicit metric dimension strings accurately', () => {
+    expect(parseDimensionValue("12'-6\"")).toEqual({ value: 12.5, unit: 'ft' });
+    expect(parseDimensionValue('4500 mm')).toEqual({ value: 4500, unit: 'mm' });
+    expect(parseDimensionValue('<>', 3250)).toEqual({ value: 3250, unit: 'unknown' });
+  });
+
+  it('expands INSERT blocks, reads $INSUNITS, and measures exact quantities from sample DXF', () => {
+    const dxfContent = buildSampleResidentialDXF();
+    const geometry = parseDXF(dxfContent);
+
+    expect(geometry.detectedUnit).toBe('mm');
+    expect(geometry.unitSource).toBe('dxf-header');
+    expect(geometry.scaleToMeters).toBe(0.001);
+    expect(geometry.stats.blocksExpanded).toBe(9);
+    // 1 slab + 9 footings + 9 expanded columns + 6 beams + 5 openings = 30 polygons
+    expect(geometry.polygons.length).toBe(30);
+
+    const takeoff = generateFullTakeoff(geometry, {
+      buildingType: 'Residential',
+      floors: 4,
+      floorHeight: 3.0,
+      excavationDepth: 1.5,
+      workingSpace: 0.3,
+      slabThickness: 0.125,
+      wallThickness: 0.23,
+      footingDepth: 0.45,
+      rateCard: DEFAULT_RATE_CARDS[0],
+    });
+
+    const exc = takeoff.boq.find((b) => b.category === 'Excavation');
+    const pcc = takeoff.boq.find((b) => b.category === 'PCC');
+    const conc = takeoff.boq.find((b) => b.category === 'Concrete');
+    const form = takeoff.boq.find((b) => b.category === 'Formwork');
+    const steel = takeoff.boq.find((b) => b.category === 'Steel');
+    const brick = takeoff.boq.find((b) => b.category === 'Brickwork');
+    const flooring = takeoff.boq.find((b) => b.category === 'Flooring');
+
+    // 9 footings of 1.8x1.8m + 0.3m working space each side = 2.4 * 2.4 * 1.5 * 9 = 77.76 m³ (NOT × 4 floors)
+    expect(exc?.quantity).toBe(77.76);
+    expect(exc?.dataSource).toBe('measured');
+    expect(exc?.linkedPolygonIds?.length).toBe(9);
+
+    // PCC: 9 * 1.95 * 1.95 * 0.10 = 3.42225 -> 3.42 m³
+    expect(pcc?.quantity).toBe(3.42);
+
+    // Concrete > 0 and includes substructure footings (1x) + superstructure (4x)
+    expect(conc).toBeDefined();
+    expect(conc!.quantity).toBeGreaterThan(80);
+    expect(conc!.rate).toBe(DEFAULT_RATE_CARDS[0].rates.Concrete.rate);
+    expect(conc!.total).toBeCloseTo(conc!.quantity * conc!.rate, 0);
+
+    // Formwork, Steel BBS, Brickwork (with opening deduction), Flooring all generated
+    expect(form?.quantity).toBeGreaterThan(0);
+    expect(steel?.quantity).toBeGreaterThan(0);
+    expect(takeoff.steelDetails.length).toBe(4);
+    expect(brick?.quantity).toBeGreaterThan(0);
+    expect(brick?.derivation?.steps.some((s) => s.result < 0)).toBe(true); // openings deducted!
+    expect(flooring?.quantity).toBe(432); // 12m * 9m * 4 floors
+  });
+
+  it('classifies L-shaped walls and large footings (> 4 m²) accurately without misclassifying as slab', () => {
+    // 2.5m x 2.5m footing (6.25 m² > 4 m²) should classify as footing, not slab
+    const footingPoly = {
+      id: 'f_test',
+      layer: '0',
+      points: [
+        { x: 0, y: 0 },
+        { x: 2.5, y: 0 },
+        { x: 2.5, y: 2.5 },
+        { x: 0, y: 2.5 },
+      ],
+      isClosed: true,
+      area: 6.25,
+      perimeter: 10,
+      centroid: { x: 1.25, y: 1.25 },
+    };
+    expect(classifyPolygon(footingPoly, 1).type).toBe('footing');
+
+    // L-shaped closed 6-vertex wall (0.23m thick, 5m + 4m legs)
+    const lWall = {
+      id: 'w_lshape',
+      layer: '0',
+      points: [
+        { x: 0, y: 0 },
+        { x: 5, y: 0 },
+        { x: 5, y: 0.23 },
+        { x: 0.23, y: 0.23 },
+        { x: 0.23, y: 4 },
+        { x: 0, y: 4 },
+      ],
+      isClosed: true,
+      area: 5 * 0.23 + 3.77 * 0.23,
+      perimeter: 18,
+      centroid: { x: 1.5, y: 1.5 },
+    };
+    expect(classifyPolygon(lWall, 1).type).toBe('wall');
+  });
+
+  it('pairs parallel double-line walls without double-counting faces', () => {
+    const walls = extractWallsFromLines(
+      [
+        { id: 'l1', layer: 'A-WALL', start: { x: 0, y: 0 }, end: { x: 10, y: 0 }, length: 10 },
+        { id: 'l2', layer: 'A-WALL', start: { x: 0, y: 0.23 }, end: { x: 10, y: 0.23 }, length: 10 },
+      ],
+      1,
+      0.23,
+    );
+    expect(walls.length).toBe(1);
+    expect(walls[0].method).toBe('parallel-pair');
+    expect(walls[0].lengthM).toBe(10);
+    expect(walls[0].thicknessM).toBeCloseTo(0.23, 2);
+  });
+
+  it('runs deterministic What-If recalculation and Revision Diff', () => {
+    const geometry = parseDXF(buildSampleResidentialDXF());
+    const baseCfg = {
+      buildingType: 'Residential',
+      floors: 4,
+      floorHeight: 3.0,
+      slabThickness: 0.125,
+      rateCard: DEFAULT_RATE_CARDS[0],
+    };
+
+    const baseTakeoff = generateFullTakeoff(geometry, baseCfg);
+    const sim = applyWhatIfPatch(
+      geometry,
+      baseCfg,
+      { summary: 'Increase slab thickness to 150mm', slabThicknessM: 0.15 },
+      baseTakeoff.boq,
+    );
+
+    expect(sim.method).toBe('deterministic');
+    expect(sim.deltaQuantities.Concrete).toBeGreaterThan(0);
+    expect(sim.deltaCost).toBeGreaterThan(0);
+
+    const rev1: ProjectRevision = {
+      id: 'r1',
+      versionLabel: 'Rev 1',
+      filename: 'plan_v1.dxf',
+      fileType: 'dxf',
+      createdAt: new Date(),
+      analysisMode: 'dxf-deterministic',
+      geometry,
+      boq: baseTakeoff.boq,
+      steelDetails: baseTakeoff.steelDetails,
+      errors: baseTakeoff.errors,
+      totalCost: baseTakeoff.totalCost,
+    };
+
+    const expandedTakeoff = generateFullTakeoff(geometry, { ...baseCfg, floors: 5 });
+    const rev2: ProjectRevision = {
+      ...rev1,
+      id: 'r2',
+      versionLabel: 'Rev 2',
+      boq: expandedTakeoff.boq,
+      totalCost: expandedTakeoff.totalCost,
+    };
+
+    const diff = diffRevisions(rev1, rev2);
+    expect(diff.deltaTotalCost).toBeGreaterThan(0);
+    const excDelta = diff.categoryDeltas.find((d) => d.category === 'Excavation');
+    expect(excDelta?.deltaQty).toBe(0); // Excavation remains constant when adding floors!
+  });
+
+  it('detects overlapping duplicate polygons and undersized columns in audit errors', () => {
+    const geom: ExtractedGeometry = {
+      polygons: [
+        {
+          id: 'c1',
+          layer: 'S-COL',
+          points: [
+            { x: 0, y: 0 },
+            { x: 0.15, y: 0 },
+            { x: 0.15, y: 0.15 },
+            { x: 0, y: 0.15 },
+          ],
+          isClosed: true,
+          area: 0.0225,
+          perimeter: 0.6,
+          centroid: { x: 0.075, y: 0.075 },
+        },
+        {
+          id: 'c2',
+          layer: 'S-COL',
+          points: [
+            { x: 0, y: 0 },
+            { x: 0.15, y: 0 },
+            { x: 0.15, y: 0.15 },
+            { x: 0, y: 0.15 },
+          ],
+          isClosed: true,
+          area: 0.0225,
+          perimeter: 0.6,
+          centroid: { x: 0.075, y: 0.075 },
+        },
+      ],
+      lines: [],
+      circles: [],
+      dimensions: [],
+      texts: [],
+      layers: ['S-COL'],
+      detectedUnit: 'm',
+      unitSource: 'dxf-header',
+      unitConfidence: 95,
+      scaleToMeters: 1,
+      stats: {
+        totalEntities: 2,
+        blocksExpanded: 0,
+        totalPolygons: 2,
+        totalLines: 0,
+        totalCircles: 0,
+        totalTexts: 0,
+        boundingBox: { minX: 0, minY: 0, maxX: 0.15, maxY: 0.15 },
+      },
+    };
+
+    const takeoff = generateFullTakeoff(geom, {
+      buildingType: 'Residential',
+      floors: 1,
+      rateCard: DEFAULT_RATE_CARDS[0],
+    });
+    expect(takeoff.errors.some((e) => e.id.includes('overlap'))).toBe(true);
+    expect(takeoff.errors.some((e) => e.id.includes('col_dim'))).toBe(true);
+  });
+});
