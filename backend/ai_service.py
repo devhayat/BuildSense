@@ -326,3 +326,82 @@ def generate_speech(text: str) -> str:
                 data = inline.data
                 return base64.b64encode(data).decode("ascii") if isinstance(data, (bytes, bytearray)) else str(data)
     return ""
+
+
+def parse_structural_schedules(texts: List[str]) -> List[Dict[str, Any]]:
+    """
+    Extract Column, Footing, Beam, and Slab reinforcement schedule entries from
+    unstructured CAD text labels or pasted structural schedule rows.
+    """
+    client = _get_client()
+    joined = "\n".join(t.strip() for t in texts[:120] if t and t.strip())
+    if not joined:
+        return []
+
+    prompt = f"""You are a Senior Structural Engineer parsing CAD reinforcement schedules.
+Extract all Column, Footing, Beam, and Slab schedule entries from these CAD text strings:
+
+{joined}
+
+Rules:
+- elementType must be one of: "Column", "Footing", "Beam", "Slab".
+- Convert dimensions to millimeters (e.g., 1.8m -> 1800, 0.45m -> 450).
+- For Column/Beam: extract mainBarCount, mainBarDiaMm, tieDiaMm, spacingMm.
+- For Footing/Slab: extract mainBarDiaMm (mesh bar diameter) and spacingMm.
+- Only return entries that actually appear in the text above."""
+
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema={
+                "type": "OBJECT",
+                "properties": {
+                    "schedules": {
+                        "type": "ARRAY",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "mark": {"type": "STRING"},
+                                "elementType": {"type": "STRING"},
+                                "widthMm": {"type": "NUMBER"},
+                                "depthMm": {"type": "NUMBER"},
+                                "thicknessMm": {"type": "NUMBER"},
+                                "mainBarCount": {"type": "NUMBER"},
+                                "mainBarDiaMm": {"type": "NUMBER"},
+                                "tieDiaMm": {"type": "NUMBER"},
+                                "spacingMm": {"type": "NUMBER"},
+                                "rawText": {"type": "STRING"},
+                            },
+                            "required": ["mark", "elementType", "rawText"],
+                        },
+                    }
+                },
+                "required": ["schedules"],
+            },
+        ),
+    )
+
+    parsed = _extract_json(response.text)
+    allowed = {"Column", "Footing", "Beam", "Slab"}
+    out: List[Dict[str, Any]] = []
+    for item in parsed.get("schedules", []):
+        mark = str(item.get("mark", "")).strip().upper()
+        etype = str(item.get("elementType", "Column"))
+        if not mark or etype not in allowed:
+            continue
+        entry: Dict[str, Any] = {
+            "id": f"sch_ai_{mark}",
+            "mark": mark,
+            "elementType": etype,
+            "rawText": str(item.get("rawText", mark)),
+            "source": "ai-table",
+        }
+        for num_field in ("widthMm", "depthMm", "thicknessMm", "mainBarCount", "mainBarDiaMm", "tieDiaMm", "spacingMm"):
+            val = item.get(num_field)
+            if isinstance(val, (int, float)) and val > 0:
+                entry[num_field] = int(round(val)) if "Count" in num_field or "Dia" in num_field or "spacing" in num_field else float(val)
+        out.append(entry)
+    return out
+

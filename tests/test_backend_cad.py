@@ -73,3 +73,17 @@ def test_fastapi_health_and_cad_endpoints():
     )
     # Either parses if converter installed locally or returns explicit 422 guidance
     assert r_dwg.status_code in (200, 422)
+
+
+def test_billing_config_and_checkout_endpoints():
+    r_cfg = client.get("/api/billing/config")
+    assert r_cfg.status_code == 200
+    assert "stripeConfigured" in r_cfg.json()
+    assert "razorpayConfigured" in r_cfg.json()
+
+    r_chk = client.post(
+        "/api/billing/create-checkout",
+        json={"planId": "pro", "orgId": "org_test", "provider": "razorpay", "currency": "INR"},
+    )
+    assert r_chk.status_code == 200
+    assert r_chk.json()["sessionId"].startswith("chk_")

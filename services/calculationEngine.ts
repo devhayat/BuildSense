@@ -19,7 +19,6 @@ import {
   SteelDetail,
   DesignError,
   DerivationStep,
-  CalculationDerivation,
   UncertaintyBand,
   CADLayerMapping,
   ElementClassification,
@@ -28,6 +27,13 @@ import {
   SimulationResult,
   ProjectRevision,
   RevisionDiffSummary,
+  StructuralScheduleEntry,
+  ConcreteGrade,
+  MasonryType,
+  ProcurementSchedule,
+  ProcurementMaterialItem,
+  RebarDiameterSummary,
+  LaborEstimateItem,
 } from '../types';
 import { DEFAULT_RATE_CARDS } from '../constants';
 
@@ -481,17 +487,135 @@ export interface TakeoffConfig {
   rateCard?: RateCard;
   layerMappings?: Record<string, CADLayerMapping>;
   entityOverrides?: Record<string, ElementClassification>;
+  schedules?: StructuralScheduleEntry[];
   patch?: WhatIfPatch;
 }
 
 export interface FullTakeoffResult {
   boq: BOQItem[];
   steelDetails: SteelDetail[];
+  schedules: StructuralScheduleEntry[];
   errors: DesignError[];
   classifiedPolygons: (ExtractedPolygon & { classification: ElementClassification; classificationInfo: ClassificationResult })[];
   classifiedCircles: (ExtractedCircle & { classification: ElementClassification })[];
   reconstructedWalls: ReconstructedWall[];
   totalCost: number;
+}
+
+// ============================================================
+// STRUCTURAL SCHEDULE PARSER (COLUMNS, FOOTINGS, BEAMS, SLABS)
+// ============================================================
+
+export function parseStructuralSchedulesFromTexts(texts: ExtractedText[]): StructuralScheduleEntry[] {
+  const byMark = new Map<string, StructuralScheduleEntry>();
+
+  for (const t of texts) {
+    const raw = t.text.trim();
+    if (!raw) continue;
+
+    // Identify structural tag prefix: C1, COL1, F1, FTG1, B1, PB1, S1
+    const markMatch = raw.match(/\b(?:COL(?:UMN)?|FTG|FOOTING|BEAM|SLAB)?\s*([CFBS]\d+|PB\d+|FB\d+)\b/i);
+    if (!markMatch) continue;
+    const mark = markMatch[1].toUpperCase();
+    const prefix = mark.charAt(0);
+    const elementType: StructuralScheduleEntry['elementType'] =
+      mark.startsWith('PB') || mark.startsWith('FB') || prefix === 'B'
+        ? 'Beam'
+        : prefix === 'F'
+          ? 'Footing'
+          : prefix === 'S'
+            ? 'Slab'
+            : 'Column';
+
+    // Dimensions: 300x450 or 1800x1800x450 or 150 THK
+    let widthMm: number | undefined;
+    let depthMm: number | undefined;
+    let thicknessMm: number | undefined;
+
+    const triple = raw.match(/(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)/i);
+    const pair = raw.match(/(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)/i);
+    const thk = raw.match(/(\d+(?:\.\d+)?)\s*(?:mm|m)?\s*(?:thk|thick)/i);
+
+    if (triple) {
+      const a = parseFloat(triple[1]);
+      const b = parseFloat(triple[2]);
+      const c = parseFloat(triple[3]);
+      widthMm = a < 20 ? a * 1000 : a;
+      depthMm = b < 20 ? b * 1000 : b;
+      thicknessMm = c < 20 ? c * 1000 : c;
+    } else if (pair) {
+      const a = parseFloat(pair[1]);
+      const b = parseFloat(pair[2]);
+      widthMm = a < 20 ? a * 1000 : a;
+      depthMm = b < 20 ? b * 1000 : b;
+    } else if (thk) {
+      const val = parseFloat(thk[1]);
+      thicknessMm = val < 5 ? val * 1000 : val;
+    }
+
+    // Main bars: 8-#16, 8-T16, 10 NOS 20DIA, 4-16mm
+    let mainBarCount: number | undefined;
+    let mainBarDiaMm: number | undefined;
+    const mainMatch = raw.match(
+      /(\d{1,2})\s*(?:NOS\.?\s*)?[-\s]*(?:(?:#|T|Y|Ø|DIA)\s*(\d{1,2})|(\d{1,2})\s*(?:mm|Ø|DIA))\b(?!\s*@)/i,
+    );
+    if (mainMatch) {
+      const cnt = parseInt(mainMatch[1], 10);
+      const dia = parseInt(mainMatch[2] || mainMatch[3], 10);
+      if (cnt >= 2 && cnt <= 40 && dia >= 8 && dia <= 32) {
+        mainBarCount = cnt;
+        mainBarDiaMm = dia;
+      }
+    }
+
+    // Mesh/Tie spacing: #12@150, 8@150, 10mm @ 150 c/c
+    let tieDiaMm: number | undefined;
+    let spacingMm: number | undefined;
+    const meshMatch = raw.match(/(?:#|T|Y|Ø)?\s*(\d{1,2})\s*(?:mm|Ø|DIA)?\s*@\s*(\d{2,3})\s*(?:mm|c\/c)?/i);
+    if (meshMatch) {
+      const d = parseInt(meshMatch[1], 10);
+      const sp = parseInt(meshMatch[2], 10);
+      if (elementType === 'Footing' || elementType === 'Slab') {
+        mainBarDiaMm = mainBarDiaMm ?? d;
+        spacingMm = sp;
+      } else {
+        tieDiaMm = d;
+        spacingMm = sp;
+      }
+    }
+
+    // Only keep entries that specify either dimensions or bar reinforcement
+    if (widthMm || thicknessMm || mainBarDiaMm || spacingMm) {
+      const existing = byMark.get(mark);
+      const candidate: StructuralScheduleEntry = {
+        id: `sch_${mark}`,
+        mark,
+        elementType,
+        widthMm: widthMm ?? existing?.widthMm,
+        depthMm: depthMm ?? existing?.depthMm,
+        thicknessMm: thicknessMm ?? existing?.thicknessMm,
+        mainBarCount: mainBarCount ?? existing?.mainBarCount,
+        mainBarDiaMm: mainBarDiaMm ?? existing?.mainBarDiaMm,
+        tieDiaMm: tieDiaMm ?? existing?.tieDiaMm,
+        spacingMm: spacingMm ?? existing?.spacingMm,
+        rawText: existing && existing.rawText.length > raw.length ? existing.rawText : raw,
+        source: 'cad-text',
+      };
+      byMark.set(mark, candidate);
+    }
+  }
+
+  return Array.from(byMark.values());
+}
+
+export function mergeSchedules(
+  parsed: StructuralScheduleEntry[],
+  extra?: StructuralScheduleEntry[],
+): StructuralScheduleEntry[] {
+  const map = new Map<string, StructuralScheduleEntry>();
+  parsed.forEach((s) => map.set(s.mark.toUpperCase(), s));
+  (extra || []).forEach((s) => map.set(s.mark.toUpperCase(), s));
+  return Array.from(map.values());
 }
 
 export function resolveRateCard(rateCard?: RateCard): RateCard {
@@ -899,54 +1023,270 @@ export function generateFullTakeoff(
     });
 
     // ============================================================
-    // 3. REINFORCEMENT STEEL & ELEMENT-WISE BBS SCHEDULE
+    // 3. REINFORCEMENT STEEL & SCHEDULE-DRIVEN BBS (IS 2502 / IS 456)
     // ============================================================
+    const parsedSchedules = parseStructuralSchedulesFromTexts(geometry.texts);
+    const schedules = mergeSchedules(parsedSchedules, config.schedules);
     const commercialMult = config.buildingType === 'Commercial' ? 1.15 : 1.0;
     const steelMult = (patch?.steelKgPerM3Multiplier ?? 1) * commercialMult;
 
-    const componentBreakdown: {
-      mark: string;
-      type: 'Footing' | 'Column' | 'Beam' | 'Slab';
-      concM3: number;
-      kgPerM3: number;
-      dia: number;
-      spacing: number;
-      shape: string;
-      linkedIds: string[];
-    }[] = [
-      { mark: 'F1-MESH', type: 'Footing', concM3: footingConcM3, kgPerM3: 55 * steelMult, dia: 12, spacing: 150, shape: 'L-Bend Mesh', linkedIds: footings.map((f) => f.id) },
-      { mark: 'C1-MAIN', type: 'Column', concM3: columnConcM3, kgPerM3: 135 * steelMult, dia: 16, spacing: 150, shape: 'Straight + Ties', linkedIds: columns.map((c) => c.id) },
-      { mark: 'B1-LONG', type: 'Beam', concM3: beamConcM3, kgPerM3: 115 * steelMult, dia: 16, spacing: 125, shape: 'Bent + Stirrups', linkedIds: beams.map((b) => b.id) },
-      { mark: 'S1-MAT', type: 'Slab', concM3: slabConcM3, kgPerM3: 75 * steelMult, dia: 10, spacing: 150, shape: 'Cranked Two-Way', linkedIds: slabs.map((s) => s.id) },
-    ];
-
+    const unitWeightKgPerM = (diaMm: number) => (diaMm * diaMm) / 162.2;
     let expectedSteelKg = 0;
-    componentBreakdown.forEach((comp, idx) => {
-      if (comp.concM3 <= 0) return;
-      const wtKg = comp.concM3 * comp.kgPerM3;
-      expectedSteelKg += wtKg;
-      const wtMT = round(wtKg / 1000, 2);
-      const unitWtKgM = (comp.dia * comp.dia) / 162.2;
-      const totalLenM = round(wtKg / unitWtKgM, 1);
+    let scheduleCoveredConcM3 = 0;
+    let totalStructuralConcM3 = footingConcM3 + columnConcM3 + beamConcM3 + slabConcM3;
 
-      steelDetails.push({
-        id: `bbs_${idx}_${comp.mark}`,
-        barMark: comp.mark,
-        elementType: comp.type,
-        diameter: comp.dia,
-        spacing: comp.spacing,
-        cuttingLengthM: totalLenM,
-        shape: comp.shape,
-        totalWeight: wtMT,
-        dataSource: 'rule-of-thumb',
-        reasoning: `${round(comp.kgPerM3, 0)} kg/m³ × ${round(comp.concM3, 2)} m³ ${comp.type.toLowerCase()} concrete`,
-        linkedPolygonIds: comp.linkedIds,
-      });
-    });
+    // 3A. Footing BBS (Schedule mesh or ratio fallback)
+    const footingSched = schedules.find((s) => s.elementType === 'Footing' && s.mainBarDiaMm && s.spacingMm);
+    if (footingConcM3 > 0) {
+      if (footingSched && footings.length > 0) {
+        const dia = footingSched.mainBarDiaMm!;
+        const spacingM = footingSched.spacingMm! / 1000;
+        let totalLenM = 0;
+        let totalBars = 0;
+        footings.forEach((f) => {
+          const dims = getOrientedDimensions(f.points, scale);
+          const fDepth = f.classificationInfo.parsedDepthM ?? defaultFootingDepth;
+          const hook = Math.max(0.15, fDepth - 0.1);
+          const nX = Math.floor(dims.longSideM / spacingM) + 1;
+          const nY = Math.floor(dims.shortSideM / spacingM) + 1;
+          const cutX = Math.max(0.4, dims.shortSideM - 0.1) + 2 * hook;
+          const cutY = Math.max(0.4, dims.longSideM - 0.1) + 2 * hook;
+          totalBars += nX + nY;
+          totalLenM += nX * cutX + nY * cutY;
+        });
+        const wtKg = totalLenM * unitWeightKgPerM(dia);
+        expectedSteelKg += wtKg;
+        scheduleCoveredConcM3 += footingConcM3;
+        steelDetails.push({
+          id: `bbs_sched_footing_${footingSched.mark}`,
+          barMark: `${footingSched.mark}-MESH`,
+          elementType: 'Footing',
+          diameter: dia,
+          spacing: footingSched.spacingMm!,
+          cuttingLengthM: round(totalLenM, 1),
+          barCount: totalBars,
+          shape: 'Two-Way L-Hook Mesh',
+          totalWeight: round(wtKg / 1000, 2),
+          dataSource: 'measured',
+          reasoning: `IS 2502 BBS from schedule "${footingSched.mark}" (${dia}mm @ ${footingSched.spacingMm}mm c/c both ways across ${footings.length} footing(s))`,
+          linkedPolygonIds: footings.map((f) => f.id),
+        });
+      } else {
+        const wtKg = footingConcM3 * (55 * steelMult);
+        expectedSteelKg += wtKg;
+        steelDetails.push({
+          id: 'bbs_ratio_footing',
+          barMark: 'F1-MESH',
+          elementType: 'Footing',
+          diameter: 12,
+          spacing: 150,
+          cuttingLengthM: round(wtKg / unitWeightKgPerM(12), 1),
+          shape: 'L-Bend Mesh',
+          totalWeight: round(wtKg / 1000, 2),
+          dataSource: 'rule-of-thumb',
+          reasoning: `${round(55 * steelMult, 0)} kg/m³ × ${round(footingConcM3, 2)} m³ footing concrete`,
+          linkedPolygonIds: footings.map((f) => f.id),
+        });
+      }
+    }
+
+    // 3B. Column BBS (Schedule main bars + stirrups or ratio fallback)
+    const colSched = schedules.find((s) => s.elementType === 'Column' && s.mainBarDiaMm && s.mainBarCount);
+    const totalColCount = columns.length + circleColumns.length;
+    if (columnConcM3 > 0) {
+      if (colSched && totalColCount > 0) {
+        const mainDia = colSched.mainBarDiaMm!;
+        const barCount = colSched.mainBarCount!;
+        const lapLenM = 45 * (mainDia / 1000);
+        const totalHeightM = floorHeight * floors;
+        const singleMainCutM = totalHeightM + lapLenM * floors;
+        const totalMainLenM = singleMainCutM * barCount * totalColCount;
+        const mainWtKg = totalMainLenM * unitWeightKgPerM(mainDia);
+
+        const tieDia = colSched.tieDiaMm || 8;
+        const tieSpacingMm = colSched.spacingMm || 150;
+        const tiesPerCol = Math.ceil(totalHeightM / (tieSpacingMm / 1000)) + floors;
+        const avgPerimM =
+          columns.length > 0
+            ? columns.reduce((s, c) => s + c.perimeter * scale, 0) / columns.length
+            : 1.5;
+        const tieCutLenM = Math.max(0.6, avgPerimM - 0.24) + 24 * (tieDia / 1000);
+        const totalTieLenM = tieCutLenM * tiesPerCol * totalColCount;
+        const tieWtKg = totalTieLenM * unitWeightKgPerM(tieDia);
+
+        expectedSteelKg += mainWtKg + tieWtKg;
+        scheduleCoveredConcM3 += columnConcM3;
+
+        steelDetails.push({
+          id: `bbs_sched_col_main_${colSched.mark}`,
+          barMark: `${colSched.mark}-MAIN`,
+          elementType: 'Column',
+          diameter: mainDia,
+          spacing: 0,
+          cuttingLengthM: round(totalMainLenM, 1),
+          barCount: barCount * totalColCount,
+          shape: 'Vertical + 45d Laps',
+          totalWeight: round(mainWtKg / 1000, 2),
+          dataSource: 'measured',
+          reasoning: `IS 2502 BBS from schedule "${colSched.mark}": ${barCount}-#${mainDia}mm × ${totalColCount} cols × ${floors}F (incl. 45d lap)`,
+          linkedPolygonIds: columns.map((c) => c.id),
+        });
+        steelDetails.push({
+          id: `bbs_sched_col_tie_${colSched.mark}`,
+          barMark: `${colSched.mark}-TIES`,
+          elementType: 'Column',
+          diameter: tieDia,
+          spacing: tieSpacingMm,
+          cuttingLengthM: round(totalTieLenM, 1),
+          barCount: tiesPerCol * totalColCount,
+          shape: 'Closed Stirrup + 135° Hooks',
+          totalWeight: round(tieWtKg / 1000, 2),
+          dataSource: 'measured',
+          reasoning: `Lateral ties #${tieDia}mm @ ${tieSpacingMm}mm c/c across ${totalColCount} cols × ${floors}F`,
+          linkedPolygonIds: columns.map((c) => c.id),
+        });
+      } else {
+        const wtKg = columnConcM3 * (135 * steelMult);
+        expectedSteelKg += wtKg;
+        steelDetails.push({
+          id: 'bbs_ratio_column',
+          barMark: 'C1-MAIN',
+          elementType: 'Column',
+          diameter: 16,
+          spacing: 150,
+          cuttingLengthM: round(wtKg / unitWeightKgPerM(16), 1),
+          shape: 'Straight + Ties',
+          totalWeight: round(wtKg / 1000, 2),
+          dataSource: 'rule-of-thumb',
+          reasoning: `${round(135 * steelMult, 0)} kg/m³ × ${round(columnConcM3, 2)} m³ column concrete`,
+          linkedPolygonIds: columns.map((c) => c.id),
+        });
+      }
+    }
+
+    // 3C. Beam BBS
+    const beamSched = schedules.find((s) => s.elementType === 'Beam' && s.mainBarDiaMm && s.mainBarCount);
+    const totalBeamLenOneFloorM =
+      beams.reduce((s, b) => s + getOrientedDimensions(b.points, scale).longSideM, 0) +
+      beamLines.reduce((s, bl) => s + bl.length * scale, 0);
+    if (beamConcM3 > 0) {
+      if (beamSched && totalBeamLenOneFloorM > 0) {
+        const mainDia = beamSched.mainBarDiaMm!;
+        const barCount = beamSched.mainBarCount!;
+        const totalBeamSpanM = totalBeamLenOneFloorM * floors;
+        const mainLenM = totalBeamSpanM * barCount * 1.12; // +12% anchorage/lap allowance
+        const mainWtKg = mainLenM * unitWeightKgPerM(mainDia);
+
+        const tieDia = beamSched.tieDiaMm || 8;
+        const tieSpacingMm = beamSched.spacingMm || 150;
+        const stirrupCount = Math.ceil(totalBeamSpanM / (tieSpacingMm / 1000));
+        const bW = (beamSched.widthMm || 230) / 1000;
+        const bD = (beamSched.depthMm || 450) / 1000;
+        const stirrupCutM = 2 * (Math.max(0.15, bW - 0.05) + Math.max(0.3, bD - 0.05)) + 24 * (tieDia / 1000);
+        const tieLenM = stirrupCount * stirrupCutM;
+        const tieWtKg = tieLenM * unitWeightKgPerM(tieDia);
+
+        expectedSteelKg += mainWtKg + tieWtKg;
+        scheduleCoveredConcM3 += beamConcM3;
+
+        steelDetails.push({
+          id: `bbs_sched_beam_main_${beamSched.mark}`,
+          barMark: `${beamSched.mark}-LONG`,
+          elementType: 'Beam',
+          diameter: mainDia,
+          spacing: 0,
+          cuttingLengthM: round(mainLenM, 1),
+          barCount: barCount * (beams.length + beamLines.length) * floors,
+          shape: 'Top/Bottom + Ld Anchorage',
+          totalWeight: round(mainWtKg / 1000, 2),
+          dataSource: 'measured',
+          reasoning: `IS 2502 BBS from schedule "${beamSched.mark}": ${barCount}-#${mainDia}mm along ${round(totalBeamSpanM, 1)}m beam run`,
+          linkedPolygonIds: beams.map((b) => b.id),
+        });
+        steelDetails.push({
+          id: `bbs_sched_beam_tie_${beamSched.mark}`,
+          barMark: `${beamSched.mark}-STIRRUP`,
+          elementType: 'Beam',
+          diameter: tieDia,
+          spacing: tieSpacingMm,
+          cuttingLengthM: round(tieLenM, 1),
+          barCount: stirrupCount,
+          shape: '2-Legged Stirrup',
+          totalWeight: round(tieWtKg / 1000, 2),
+          dataSource: 'measured',
+          reasoning: `2-legged stirrups #${tieDia}mm @ ${tieSpacingMm}mm c/c along ${round(totalBeamSpanM, 1)}m beam span`,
+          linkedPolygonIds: beams.map((b) => b.id),
+        });
+      } else {
+        const wtKg = beamConcM3 * (115 * steelMult);
+        expectedSteelKg += wtKg;
+        steelDetails.push({
+          id: 'bbs_ratio_beam',
+          barMark: 'B1-LONG',
+          elementType: 'Beam',
+          diameter: 16,
+          spacing: 125,
+          cuttingLengthM: round(wtKg / unitWeightKgPerM(16), 1),
+          shape: 'Bent + Stirrups',
+          totalWeight: round(wtKg / 1000, 2),
+          dataSource: 'rule-of-thumb',
+          reasoning: `${round(115 * steelMult, 0)} kg/m³ × ${round(beamConcM3, 2)} m³ beam concrete`,
+          linkedPolygonIds: beams.map((b) => b.id),
+        });
+      }
+    }
+
+    // 3D. Slab BBS
+    const slabSched = schedules.find((s) => s.elementType === 'Slab' && s.mainBarDiaMm && s.spacingMm);
+    if (slabConcM3 > 0) {
+      if (slabSched && totalSlabAreaPerFloorM2 > 0) {
+        const dia = slabSched.mainBarDiaMm!;
+        const spacingM = slabSched.spacingMm! / 1000;
+        // Two-way slab mat: 2 orthogonal layers of bars per m² + ~10% crank/chair allowance
+        const matLenM = (2 / spacingM) * totalSlabAreaPerFloorM2 * floors * 1.1;
+        const wtKg = matLenM * unitWeightKgPerM(dia);
+        expectedSteelKg += wtKg;
+        scheduleCoveredConcM3 += slabConcM3;
+
+        steelDetails.push({
+          id: `bbs_sched_slab_${slabSched.mark}`,
+          barMark: `${slabSched.mark}-MAT`,
+          elementType: 'Slab',
+          diameter: dia,
+          spacing: slabSched.spacingMm!,
+          cuttingLengthM: round(matLenM, 1),
+          shape: 'Two-Way Cranked Mesh',
+          totalWeight: round(wtKg / 1000, 2),
+          dataSource: 'measured',
+          reasoning: `IS 2502 BBS from schedule "${slabSched.mark}": #${dia}mm @ ${slabSched.spacingMm}mm both ways across ${round(totalSlabAreaPerFloorM2 * floors, 1)} m²`,
+          linkedPolygonIds: slabs.map((s) => s.id),
+        });
+      } else {
+        const wtKg = slabConcM3 * (75 * steelMult);
+        expectedSteelKg += wtKg;
+        steelDetails.push({
+          id: 'bbs_ratio_slab',
+          barMark: 'S1-MAT',
+          elementType: 'Slab',
+          diameter: 10,
+          spacing: 150,
+          cuttingLengthM: round(wtKg / unitWeightKgPerM(10), 1),
+          shape: 'Cranked Two-Way',
+          totalWeight: round(wtKg / 1000, 2),
+          dataSource: 'rule-of-thumb',
+          reasoning: `${round(75 * steelMult, 0)} kg/m³ × ${round(slabConcM3, 2)} m³ slab concrete`,
+          linkedPolygonIds: slabs.map((s) => s.id),
+        });
+      }
+    }
 
     const expectedMT = round(expectedSteelKg / 1000, 2);
-    const lowMT = round(expectedMT * 0.82, 2);
-    const highMT = round(expectedMT * 1.18, 2);
+    const scheduleCoverage = totalStructuralConcM3 > 0 ? scheduleCoveredConcM3 / totalStructuralConcM3 : 0;
+    const isScheduleDriven = scheduleCoverage >= 0.7;
+    const steelConfidence = isScheduleDriven ? 84 : scheduleCoverage > 0 ? 74 : 65;
+    const spread = isScheduleDriven ? 0.06 : 0.18;
+    const lowMT = round(expectedMT * (1 - spread), 2);
+    const highMT = round(expectedMT * (1 + spread), 2);
     const steelWaste = WASTE_FACTORS.Steel.factor;
     const steelRate = getRate(rateCard, 'Steel', patch?.steelRateMultiplier ?? 1);
 
@@ -954,21 +1294,27 @@ export function generateFullTakeoff(
       low: lowMT,
       expected: expectedMT,
       high: highMT,
-      confidencePercent: 65,
-      reason: `Component-weighted IS 456 steel ratios applied to measured concrete volumes (${config.buildingType}). Upload structural BBS schedule for ±2% precision.`,
+      confidencePercent: steelConfidence,
+      reason: isScheduleDriven
+        ? `Derived from ${schedules.length} parsed structural schedule spec(s) using IS 2502 cutting lengths (±6% lap/wastage tolerance).`
+        : `Component-weighted IS 456 steel ratios applied to measured concrete volumes (${config.buildingType}). Add schedule annotations (e.g. C1 300x450 8-#16 8@150) for BBS precision.`,
     };
 
     boq.push({
       id: 'boq_steel',
       category: 'Steel',
-      description: `Fe500D TMT reinforcement steel (component-weighted from measured concrete; range ${lowMT}–${highMT} MT)`,
+      description: isScheduleDriven
+        ? `Fe500D TMT reinforcement steel (Schedule-driven IS 2502 BBS across ${schedules.length} mark(s); range ${lowMT}–${highMT} MT)`
+        : `Fe500D TMT reinforcement steel (component-weighted from measured concrete; range ${lowMT}–${highMT} MT)`,
       quantity: expectedMT,
       unit: 'MT',
       rate: steelRate,
       total: round(expectedMT * steelRate, 2),
-      confidence: 65,
-      reasoning: `Calculated per structural element type from measured concrete: Footings (~55 kg/m³), Columns (~135 kg/m³), Beams (~115 kg/m³), Slabs (~75 kg/m³).`,
-      dataSource: 'rule-of-thumb',
+      confidence: steelConfidence,
+      reasoning: isScheduleDriven
+        ? `Calculated from structural schedule bars (${schedules.map((s) => s.mark).join(', ')}) and measured CAD spans/heights.`
+        : `Calculated per structural element type from measured concrete: Footings (~55 kg/m³), Columns (~135 kg/m³), Beams (~115 kg/m³), Slabs (~75 kg/m³).`,
+      dataSource: isScheduleDriven ? 'measured' : 'rule-of-thumb',
       uncertainty,
       wasteFactor: steelWaste,
       quantityWithWaste: round(expectedMT * (1 + steelWaste), 2),
@@ -1177,12 +1523,14 @@ export function generateFullTakeoff(
   // ============================================================
   // 6. DETERMINISTIC DESIGN ERROR & CONSISTENCY CHECKS
   // ============================================================
-  const errors = detectDesignErrors(geometry, classifiedPolygons, reconstructedWalls, scale);
+  const parsedSchedulesAll = mergeSchedules(parseStructuralSchedulesFromTexts(geometry.texts), config.schedules);
+  const errors = detectDesignErrors(geometry, classifiedPolygons, reconstructedWalls, scale, parsedSchedulesAll);
   const totalCost = round(boq.reduce((sum, item) => sum + item.total, 0), 2);
 
   return {
     boq,
     steelDetails,
+    schedules: parsedSchedulesAll,
     errors,
     classifiedPolygons,
     classifiedCircles,
@@ -1193,9 +1541,10 @@ export function generateFullTakeoff(
 
 export function detectDesignErrors(
   geometry: ExtractedGeometry,
-  classifiedPolygons: (ExtractedPolygon & { classification: ElementClassification })[],
+  classifiedPolygons: (ExtractedPolygon & { classification: ElementClassification; tag?: string })[],
   reconstructedWalls: ReconstructedWall[],
   scaleToMeters: number,
+  schedules: StructuralScheduleEntry[] = [],
 ): DesignError[] {
   const errors: DesignError[] = [];
   const bb = geometry.stats.boundingBox;
@@ -1310,7 +1659,284 @@ export function detectDesignErrors(
     });
   }
 
+  // 6. Plan-vs-Schedule & IS 456 Reinforcement Compliance Checks
+  schedules.forEach((sch) => {
+    if (sch.elementType === 'Column') {
+      if (sch.mainBarDiaMm && sch.mainBarDiaMm < 12) {
+        errors.push({
+          id: `err_sch_col_dia_${sch.mark}`,
+          severity: 'Critical',
+          location: `Column Schedule ${sch.mark}`,
+          issue: `Main longitudinal bar diameter ${sch.mainBarDiaMm}mm is below IS 456 Cl. 26.5.3.1 minimum (12mm).`,
+          recommendation: 'Upgrade longitudinal reinforcement in column schedule to at least 12mm bars.',
+          detectedBy: 'code-compliance',
+        });
+      }
+      if (sch.mainBarCount && sch.mainBarCount < 4) {
+        errors.push({
+          id: `err_sch_col_cnt_${sch.mark}`,
+          severity: 'Critical',
+          location: `Column Schedule ${sch.mark}`,
+          issue: `Rectangular column specifies ${sch.mainBarCount} longitudinal bars (< 4 bars minimum per IS 456).`,
+          recommendation: 'Provide at least 4 longitudinal bars in rectangular columns (6 for circular).',
+          detectedBy: 'code-compliance',
+        });
+      }
+    }
+
+    if (sch.spacingMm && sch.spacingMm > 300) {
+      errors.push({
+        id: `err_sch_spacing_${sch.mark}`,
+        severity: 'Warning',
+        location: `Schedule ${sch.mark}`,
+        issue: `Reinforcement/tie spacing ${sch.spacingMm}mm exceeds standard 300mm maximum limit.`,
+        recommendation: 'Reduce tie/mesh spacing to <= 300mm (or <= least lateral dimension for columns).',
+        detectedBy: 'code-compliance',
+      });
+    }
+  });
+
+  // Cross-check CAD tagged polygons vs schedule section sizes
+  classifiedPolygons.forEach((poly) => {
+    if (!poly.tag) return;
+    const tagMatch = poly.tag.match(/\b([CFBS]\d+|PB\d+)\b/i);
+    if (!tagMatch) return;
+    const mark = tagMatch[1].toUpperCase();
+    const sched = schedules.find((s) => s.mark.toUpperCase() === mark);
+    if (!sched || !sched.widthMm || !sched.depthMm) return;
+
+    const dims = getOrientedDimensions(poly.points, scaleToMeters);
+    const cadShortMm = Math.round(dims.shortSideM * 1000);
+    const cadLongMm = Math.round(dims.longSideM * 1000);
+    const schedShortMm = Math.min(sched.widthMm, sched.depthMm);
+    const schedLongMm = Math.max(sched.widthMm, sched.depthMm);
+
+    if (Math.abs(cadShortMm - schedShortMm) > 35 || Math.abs(cadLongMm - schedLongMm) > 35) {
+      errors.push({
+        id: `err_plan_vs_sched_${poly.id}_${mark}`,
+        severity: 'Warning',
+        location: `${poly.id} (${mark} on Layer ${poly.layer})`,
+        issue: `Plan-vs-Schedule dimension mismatch: CAD polygon is ${cadShortMm}×${cadLongMm}mm vs schedule ${mark} (${schedShortMm}×${schedLongMm}mm).`,
+        recommendation: 'Reconcile structural plan geometry with the structural schedule before concreting.',
+        detectedBy: 'code-compliance',
+        linkedEntityIds: [poly.id],
+      });
+    }
+  });
+
   return errors;
+}
+
+// ============================================================
+// MATERIAL PROCUREMENT & MIX-DESIGN CALCULATOR
+// ============================================================
+
+const CONCRETE_MIX_COEFFS: Record<
+  ConcreteGrade,
+  { ratioLabel: string; cementBagsPerM3: number; sandM3PerM3: number; aggM3PerM3: number }
+> = {
+  // Dry volume factor = 1.54, 1 bag 50kg cement = 0.035 m³
+  M15: { ratioLabel: '1:2:4 (Nominal PCC)', cementBagsPerM3: 6.29, sandM3PerM3: 0.44, aggM3PerM3: 0.88 },
+  M20: { ratioLabel: '1:1.5:3 (IS Nominal)', cementBagsPerM3: 8.0, sandM3PerM3: 0.42, aggM3PerM3: 0.84 },
+  M25: { ratioLabel: '1:1:2 (Nominal/Design)', cementBagsPerM3: 11.0, sandM3PerM3: 0.39, aggM3PerM3: 0.77 },
+  M30: { ratioLabel: 'Design Mix (~410 kg/m³)', cementBagsPerM3: 8.2, sandM3PerM3: 0.43, aggM3PerM3: 0.86 },
+};
+
+export function calculateMaterialProcurement(params: {
+  boq: BOQItem[];
+  steelDetails: SteelDetail[];
+  concreteGrade?: ConcreteGrade;
+  masonryType?: MasonryType;
+  wallThicknessM?: number;
+}): ProcurementSchedule {
+  const concreteGrade: ConcreteGrade = params.concreteGrade || 'M25';
+  const masonryType: MasonryType = params.masonryType || 'clay-brick';
+  const wallThkM = params.wallThicknessM || 0.23;
+
+  const qtyOf = (cat: string) =>
+    params.boq.filter((b) => b.category === cat).reduce((s, b) => s + b.quantity, 0);
+
+  const pccM3 = qtyOf('PCC');
+  const rccM3 = qtyOf('Concrete');
+  const brickworkM2 = qtyOf('Brickwork');
+  const plasterM2 = qtyOf('Plaster');
+  const formworkM2 = qtyOf('Formwork');
+  const flooringM2 = qtyOf('Flooring');
+  const steelMT = qtyOf('Steel');
+
+  const mix = CONCRETE_MIX_COEFFS[concreteGrade];
+  const pccMix = CONCRETE_MIX_COEFFS.M15;
+
+  // Masonry volume & mortar (CM 1:6 -> 0.25 m³ dry mortar per m³ brickwork; 1 bag cement = 0.035 m³)
+  const masonryM3 = brickworkM2 * wallThkM;
+  const masonryMortarDryM3 = masonryType === 'clay-brick' ? masonryM3 * 0.25 : 0;
+  const masonryCementBags = masonryMortarDryM3 > 0 ? (masonryMortarDryM3 * (1 / 7)) / 0.035 : 0;
+  const masonrySandM3 = masonryMortarDryM3 * (6 / 7);
+
+  // Plaster mortar (avg 15mm + irregularity -> 0.022 m³ dry mortar per m² in CM 1:4)
+  const plasterDryM3 = plasterM2 * 0.022;
+  const plasterCementBags = (plasterDryM3 * (1 / 5)) / 0.035;
+  const plasterSandM3 = plasterDryM3 * (4 / 5);
+
+  const totalCementNet = pccM3 * pccMix.cementBagsPerM3 + rccM3 * mix.cementBagsPerM3 + masonryCementBags + plasterCementBags;
+  const totalSandNet = pccM3 * pccMix.sandM3PerM3 + rccM3 * mix.sandM3PerM3 + masonrySandM3 + plasterSandM3;
+  const totalAggNet = pccM3 * pccMix.aggM3PerM3 + rccM3 * mix.aggM3PerM3;
+
+  const materials: ProcurementMaterialItem[] = [];
+
+  if (totalCementNet > 0) {
+    materials.push({
+      id: 'mat_cement',
+      material: 'OPC 53 / PPC Cement',
+      specification: `50 kg Bags • ${concreteGrade} (${mix.ratioLabel}) + CM 1:6/1:4`,
+      netQuantity: round(totalCementNet, 0),
+      orderQuantity: Math.ceil(totalCementNet * 1.03),
+      wastePercent: 3,
+      unit: 'Bags',
+      altDisplay: `${round((Math.ceil(totalCementNet * 1.03) * 50) / 1000, 2)} MT`,
+      formula: `PCC(${round(pccM3, 1)}×${pccMix.cementBagsPerM3}) + RCC(${round(rccM3, 1)}×${mix.cementBagsPerM3}) + Masonry/Plaster`,
+      sourceCategories: ['PCC', 'Concrete', 'Brickwork', 'Plaster'],
+    });
+  }
+
+  if (totalSandNet > 0) {
+    const orderSand = round(totalSandNet * 1.05, 2);
+    materials.push({
+      id: 'mat_sand',
+      material: 'River Sand / M-Sand (Zone II)',
+      specification: 'Fine aggregate for concrete, masonry & plaster',
+      netQuantity: round(totalSandNet, 2),
+      orderQuantity: orderSand,
+      wastePercent: 5,
+      unit: 'm³',
+      altDisplay: `${round(orderSand * 35.3147, 0)} cft (${round(orderSand / 2.8317, 1)} brass)`,
+      formula: `PCC(${round(pccM3, 1)}×${pccMix.sandM3PerM3}) + RCC(${round(rccM3, 1)}×${mix.sandM3PerM3}) + Mortar(${round(masonrySandM3 + plasterSandM3, 1)})`,
+      sourceCategories: ['PCC', 'Concrete', 'Brickwork', 'Plaster'],
+    });
+  }
+
+  if (totalAggNet > 0) {
+    const orderAgg = round(totalAggNet * 1.05, 2);
+    materials.push({
+      id: 'mat_agg',
+      material: 'Crushed Stone Aggregate (20mm/10mm)',
+      specification: 'Coarse aggregate graded per IS 383',
+      netQuantity: round(totalAggNet, 2),
+      orderQuantity: orderAgg,
+      wastePercent: 5,
+      unit: 'm³',
+      altDisplay: `${round(orderAgg * 35.3147, 0)} cft (${round(orderAgg / 2.8317, 1)} brass)`,
+      formula: `PCC(${round(pccM3, 1)}×${pccMix.aggM3PerM3}) + RCC(${round(rccM3, 1)}×${mix.aggM3PerM3})`,
+      sourceCategories: ['PCC', 'Concrete'],
+    });
+  }
+
+  if (brickworkM2 > 0) {
+    if (masonryType === 'clay-brick') {
+      const netBricks = Math.round(masonryM3 * 500);
+      materials.push({
+        id: 'mat_bricks',
+        material: 'Modular Clay Bricks (190×90×90mm)',
+        specification: `500 bricks/m³ across ${round(masonryM3, 1)} m³ masonry`,
+        netQuantity: netBricks,
+        orderQuantity: Math.ceil(netBricks * 1.05),
+        wastePercent: 5,
+        unit: 'Nos',
+        formula: `${round(brickworkM2, 1)} m² × ${wallThkM}m × 500 bricks/m³`,
+        sourceCategories: ['Brickwork'],
+      });
+    } else {
+      const netBlocks = Math.round(brickworkM2 * 8.33);
+      materials.push({
+        id: 'mat_aac',
+        material: 'AAC Lightweight Blocks (600×200mm)',
+        specification: `8.33 blocks/m² wall area + thin-bed adhesive`,
+        netQuantity: netBlocks,
+        orderQuantity: Math.ceil(netBlocks * 1.04),
+        wastePercent: 4,
+        unit: 'Blocks',
+        altDisplay: `+ ${Math.ceil(brickworkM2 * 4)} kg Polymer Adhesive`,
+        formula: `${round(brickworkM2, 1)} m² × 8.33 blocks/m²`,
+        sourceCategories: ['Brickwork'],
+      });
+    }
+  }
+
+  // Rebar grouped by diameter from SteelDetail[]
+  const diaMap = new Map<number, { wtMT: number; lenM: number }>();
+  params.steelDetails.forEach((bar) => {
+    const cur = diaMap.get(bar.diameter) || { wtMT: 0, lenM: 0 };
+    cur.wtMT += bar.totalWeight;
+    cur.lenM += bar.cuttingLengthM ?? (bar.totalWeight * 1000) / ((bar.diameter * bar.diameter) / 162.2);
+    diaMap.set(bar.diameter, cur);
+  });
+
+  // Scale diameter weights proportionally if Steel BOQ differs from BBS sum (e.g. manual overrides)
+  const bbsSumMT = Array.from(diaMap.values()).reduce((s, v) => s + v.wtMT, 0);
+  const scaleFactor = bbsSumMT > 0 && steelMT > 0 ? steelMT / bbsSumMT : 1;
+
+  const rebarByDiameter: RebarDiameterSummary[] = Array.from(diaMap.entries())
+    .sort(([a], [b]) => a - b)
+    .map(([dia, val]) => {
+      const weightMT = round(val.wtMT * scaleFactor * 1.05, 2); // +5% rolling/lap procurement margin
+      const weightKg = round(weightMT * 1000, 0);
+      return {
+        diameterMm: dia,
+        weightMT,
+        weightKg,
+        lengthM: round(val.lenM * scaleFactor * 1.05, 1),
+        bundlesApprox: Math.ceil(weightKg / 50),
+      };
+    });
+
+  // Labor Man-Days Estimate (CPWD norms)
+  const labor: LaborEstimateItem[] = [];
+  const totalConcrete = pccM3 + rccM3;
+  if (totalConcrete > 0) {
+    labor.push({
+      trade: 'Concreting Crew (Mason + Helpers)',
+      manDays: Math.ceil(totalConcrete * 0.85),
+      basis: `${round(totalConcrete, 1)} m³ PCC/RCC × 0.85 man-days/m³`,
+    });
+  }
+  if (formworkM2 > 0) {
+    labor.push({
+      trade: 'Shuttering Carpenters & Fitters',
+      manDays: Math.ceil(formworkM2 * 0.35),
+      basis: `${round(formworkM2, 1)} m² shuttering × 0.35 man-days/m²`,
+    });
+  }
+  if (steelMT > 0) {
+    labor.push({
+      trade: 'Bar Benders & Steel Fixers',
+      manDays: Math.ceil(steelMT * 12),
+      basis: `${round(steelMT, 2)} MT Fe500D × 12 man-days/MT`,
+    });
+  }
+  if (brickworkM2 + plasterM2 > 0) {
+    labor.push({
+      trade: 'Masonry & Plastering Masons',
+      manDays: Math.ceil(brickworkM2 * 0.45 + plasterM2 * 0.18),
+      basis: `Masonry (${round(brickworkM2, 1)} m² × 0.45) + Plaster (${round(plasterM2, 1)} m² × 0.18)`,
+    });
+  }
+  if (flooringM2 > 0) {
+    labor.push({
+      trade: 'Tile & Flooring Setters',
+      manDays: Math.ceil(flooringM2 * 0.22),
+      basis: `${round(flooringM2, 1)} m² flooring × 0.22 man-days/m²`,
+    });
+  }
+
+  return {
+    concreteGrade,
+    masonryType,
+    materials,
+    rebarByDiameter,
+    labor,
+    totalConcreteM3: round(totalConcrete, 2),
+    totalSteelMT: round(steelMT, 2),
+  };
 }
 
 // ============================================================

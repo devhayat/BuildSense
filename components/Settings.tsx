@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { AuthUser, RateCard } from '../types';
+import { AuthUser, BillingSubscription, RateCard } from '../types';
 import { AppSettings, clearAllData } from '../services/storage';
 import { checkBackendHealth, BackendHealth } from '../services/cadApi';
 import { isFirebaseConfigured } from '../services/firebase';
-import { CheckCircle2, Cloud, Database, RotateCcw, Server, Sliders, XCircle } from 'lucide-react';
+import { CheckCircle2, Cloud, CreditCard, Database, RotateCcw, Server, Sliders, XCircle } from 'lucide-react';
 
 interface SettingsProps {
   settings: AppSettings;
@@ -11,6 +11,8 @@ interface SettingsProps {
   rateCards: RateCard[];
   onUpdateRateCards: (cards: RateCard[]) => void;
   user: AuthUser;
+  subscription: BillingSubscription;
+  onOpenUpgrade: () => void;
   onResetWorkspace: () => void;
 }
 
@@ -20,6 +22,8 @@ export const Settings: React.FC<SettingsProps> = ({
   rateCards,
   onUpdateRateCards,
   user,
+  subscription,
+  onOpenUpgrade,
   onResetWorkspace,
 }) => {
   const [health, setHealth] = useState<BackendHealth | null>(null);
@@ -116,18 +120,31 @@ export const Settings: React.FC<SettingsProps> = ({
 
         <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-2">
           <div className="flex items-center gap-2 text-xs font-black uppercase text-slate-400">
-            <RotateCcw size={15} className="text-red-500" /> Local Cache Control
+            <CreditCard size={15} className="text-indigo-600" /> Subscription & Plan
           </div>
-          <p className="text-xs text-slate-500">Reset demo projects & local IndexedDB storage.</p>
-          <button
-            onClick={async () => {
-              await clearAllData();
-              onResetWorkspace();
-            }}
-            className="mt-1 px-4 py-2 bg-red-50 hover:bg-red-100 text-red-700 rounded-xl text-xs font-black uppercase tracking-wider"
-          >
-            Reset Local Cache
-          </button>
+          <p className="text-sm font-black text-slate-900 uppercase">
+            {subscription.planId} ({subscription.status})
+          </p>
+          <p className="text-[11px] text-slate-500">
+            {subscription.maxProjects ? `Limit: ${subscription.maxProjects} active projects.` : 'Unlimited CAD projects & exports.'}
+          </p>
+          <div className="flex gap-2 pt-1">
+            <button
+              onClick={onOpenUpgrade}
+              className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black uppercase tracking-wider"
+            >
+              Manage Plan
+            </button>
+            <button
+              onClick={async () => {
+                await clearAllData();
+                onResetWorkspace();
+              }}
+              className="px-3 py-1.5 bg-red-50 hover:bg-red-100 text-red-700 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1"
+            >
+              <RotateCcw size={12} /> Reset Cache
+            </button>
+          </div>
         </div>
       </div>
 

@@ -2,13 +2,16 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BOQItem,
   CADLayerMapping,
+  ConcreteGrade,
   DrawingUnit,
   ElementClassification,
   ExtractedGeometry,
+  MasonryType,
   Project,
   ProjectRevision,
   RateCard,
   SteelDetail,
+  StructuralScheduleEntry,
   WhatIfPatch,
 } from '../types';
 import {
@@ -37,20 +40,25 @@ import {
   Sparkles,
   AlertTriangle,
   SlidersHorizontal,
+  Truck,
 } from 'lucide-react';
 import { BOQTable } from './BOQTable';
 import { ErrorDetector } from './ErrorDetector';
 import { WhatIfSimulator } from './WhatIfSimulator';
 import { CADViewer } from './CADViewer';
+import { ProcurementPanel } from './ProcurementPanel';
 import { geminiService, decodeBase64, decodeAudioData } from '../services/gemini';
 import { DEFAULT_RATE_CARDS, MOCK_BOQ, MOCK_STEEL_DETAILS, getRoleTheme } from '../constants';
 import { parseCADUpload } from '../services/cadApi';
-import { parseDXF, getScaleToMeters } from '../services/dxfParser';
+import { getScaleToMeters } from '../services/dxfParser';
 import { buildSampleResidentialDXF } from '../services/sampleDxf';
 import {
+  calculateMaterialProcurement,
   classifyLayerByRules,
   diffRevisions,
   generateFullTakeoff,
+  mergeSchedules,
+  parseStructuralSchedulesFromTexts,
   TakeoffConfig,
 } from '../services/calculationEngine';
 import {
@@ -79,7 +87,7 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
   onUploadFileToCloud,
 }) => {
   const [activeSubTab, setActiveSubTab] = useState<
-    'boq' | 'steel' | 'costs' | 'errors' | 'what-if' | 'diff'
+    'boq' | 'procurement' | 'steel' | 'costs' | 'errors' | 'what-if' | 'diff'
   >('boq');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisPhase, setAnalysisPhase] = useState('');
@@ -92,6 +100,8 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
   const [isPlayingAudio, setIsPlayingAudio] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
   const [showSteelManualModal, setShowSteelManualModal] = useState(false);
+  const [showScheduleModal, setShowScheduleModal] = useState(false);
+  const [newScheduleText, setNewScheduleText] = useState('');
   const [showLayerModal, setShowLayerModal] = useState(false);
 
   const [exportOptions, setExportOptions] = useState({
@@ -160,9 +170,31 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
       rateCard: activeRateCard,
       layerMappings: project.layerMappings,
       entityOverrides: project.entityOverrides,
+      schedules: project.schedules,
     }),
     [project, activeRateCard],
   );
+
+  const concreteGrade: ConcreteGrade = project.concreteGrade || 'M25';
+  const masonryType: MasonryType = project.masonryType || 'clay-brick';
+
+  const procurementSchedule = useMemo(
+    () =>
+      calculateMaterialProcurement({
+        boq: boqData,
+        steelDetails,
+        concreteGrade,
+        masonryType,
+        wallThicknessM: project.wallThickness ?? 0.23,
+      }),
+    [boqData, steelDetails, concreteGrade, masonryType, project.wallThickness],
+  );
+
+  const activeSchedules: StructuralScheduleEntry[] = useMemo(() => {
+    if (project.schedules && project.schedules.length > 0) return project.schedules;
+    if (activeRevision?.schedules && activeRevision.schedules.length > 0) return activeRevision.schedules;
+    return activeGeometry ? parseStructuralSchedulesFromTexts(activeGeometry.texts) : [];
+  }, [project.schedules, activeRevision?.schedules, activeGeometry]);
 
   // Live classified polygons/circles for interactive CADViewer highlighting
   const liveGeometryView = useMemo(() => {
@@ -233,6 +265,7 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
       wallThickness: mergedProject.wallThickness ?? 0.23,
       layerMappings: mergedProject.layerMappings,
       entityOverrides: mergedProject.entityOverrides,
+      schedules: mergedProject.schedules,
       ...nextConfigOverrides,
     };
 
@@ -243,6 +276,7 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
             ...rev,
             geometry,
             layerMappings: mergedProject.layerMappings,
+            schedules: takeoff.schedules,
             boq: takeoff.boq,
             steelDetails: takeoff.steelDetails,
             errors: takeoff.errors,
@@ -255,6 +289,7 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
       ...mergedProject,
       boq: takeoff.boq,
       steelDetails: takeoff.steelDetails,
+      schedules: takeoff.schedules,
       errors: takeoff.errors,
       revisions: nextRevs,
       lastAnalyzedAt: new Date(),
@@ -310,18 +345,25 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
         let analysisMode: Project['analysisMode'] =
           parsed.fileType === 'pdf' ? 'pdf-vector' : 'dxf-deterministic';
 
+        let aiSchedules: StructuralScheduleEntry[] = [];
         try {
-          const aiMappings = await geminiService.classifyLayers({
-            layers: geometry.layers,
-            layerStats: geometry.layerStats || [],
-            sampleTexts: geometry.texts.slice(0, 40).map((t) => t.text),
-            buildingType: project.buildingType,
-          });
+          const [aiMappings, extractedSchedules] = await Promise.all([
+            geminiService.classifyLayers({
+              layers: geometry.layers,
+              layerStats: geometry.layerStats || [],
+              sampleTexts: geometry.texts.slice(0, 40).map((t) => t.text),
+              buildingType: project.buildingType,
+            }),
+            geometry.texts.length > 0
+              ? geminiService.parseSchedules(geometry.texts.map((t) => t.text)).catch(() => [])
+              : Promise.resolve([]),
+          ]);
           Object.entries(aiMappings).forEach(([layerName, aiMap]) => {
             if (baseMappings[layerName]?.elementType === 'unknown' || aiMap.confidence > 80) {
               baseMappings[layerName] = aiMap;
             }
           });
+          aiSchedules = extractedSchedules;
           analysisMode = parsed.fileType === 'pdf' ? 'pdf-vector' : 'dxf-hybrid-ai';
         } catch {
           setAnalysisNotice(
@@ -329,10 +371,16 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
           );
         }
 
-        setAnalysisPhase('Running deterministic BOQ, BBS & geometric checks...');
+        const mergedSchedules = mergeSchedules(
+          parseStructuralSchedulesFromTexts(geometry.texts),
+          aiSchedules,
+        );
+
+        setAnalysisPhase('Running deterministic BOQ, schedule BBS & geometric checks...');
         const takeoff = generateFullTakeoff(geometry, {
           ...takeoffConfig,
           layerMappings: baseMappings,
+          schedules: mergedSchedules,
         });
 
         const newRevision: ProjectRevision = {
@@ -344,6 +392,7 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
           analysisMode,
           geometry,
           layerMappings: baseMappings,
+          schedules: takeoff.schedules,
           boq: takeoff.boq,
           steelDetails: takeoff.steelDetails,
           errors: takeoff.errors,
@@ -375,6 +424,7 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
           entityOverrides: {},
           boq: takeoff.boq,
           steelDetails: takeoff.steelDetails,
+          schedules: takeoff.schedules,
           errors: takeoff.errors,
           analysisMode,
           status: 'Analyzed',
@@ -724,6 +774,37 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
     setNewSteel({ barMark: '', elementType: 'Column', diameter: 16, spacing: 150, shape: 'Straight', totalWeight: 0 });
   };
 
+  const handleAddScheduleFromText = async () => {
+    const raw = newScheduleText.trim();
+    if (!raw) return;
+    const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    let parsed = parseStructuralSchedulesFromTexts(
+      lines.map((txt, idx) => ({ id: `manual_sch_${idx}`, layer: 'SCHEDULE', text: txt, position: { x: 0, y: 0 } })),
+    );
+    if (parsed.length === 0) {
+      try {
+        parsed = await geminiService.parseSchedules(lines);
+      } catch {
+        setAnalysisError('Could not parse schedule syntax. Example: "C1 300x450 8-#16 8@150" or "F1 1800x1800x450 #12@150".');
+        return;
+      }
+    }
+    if (parsed.length === 0) {
+      setAnalysisError('No structural schedule entries recognized. Example: "C1 300x450 8-#16 8@150".');
+      return;
+    }
+
+    const merged = mergeSchedules(activeSchedules, parsed);
+    if (activeGeometry) {
+      recalculateFromGeometry(activeGeometry, { schedules: merged }, { schedules: merged });
+    } else {
+      updateProject({ ...project, schedules: merged, isDemoData: false });
+    }
+    setNewScheduleText('');
+    setShowScheduleModal(false);
+    setAnalysisNotice(`Added ${parsed.length} schedule spec(s) and recalculated BBS.`);
+  };
+
   const handleExport = async () => {
     const { format, columns } = exportOptions;
     if (!boqData || boqData.length === 0) {
@@ -733,9 +814,9 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
 
     try {
       if (format === 'xlsx') {
-        await exportProjectExcel(project, boqData, steelDetails, errorsList, currencySymbol);
+        await exportProjectExcel(project, boqData, steelDetails, errorsList, currencySymbol, procurementSchedule);
       } else if (format === 'pdf') {
-        printProjectPDFReport(project, boqData, steelDetails, errorsList, currencySymbol);
+        printProjectPDFReport(project, boqData, steelDetails, errorsList, currencySymbol, procurementSchedule);
       } else if (format === 'csv') {
         exportProjectCSV(project, boqData, columns);
       } else if (format === 'json') {
@@ -1010,6 +1091,7 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
           <div className="flex bg-slate-100 p-1.5 rounded-2xl w-full overflow-x-auto border border-slate-200 shadow-inner no-scrollbar gap-1">
             {[
               { id: 'boq', label: 'Takeoff BOQ', icon: <FileText size={16} /> },
+              { id: 'procurement', label: 'Procurement', icon: <Truck size={16} /> },
               { id: 'steel', label: `Steel BBS (${steelDetails.length})`, icon: <Package size={16} /> },
               { id: 'costs', label: 'Cost & Rates', icon: <PieChartIcon size={16} /> },
               { id: 'errors', label: `Audit (${errorsList.length})`, icon: <ShieldAlert size={16} /> },
@@ -1042,22 +1124,63 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
               />
             )}
 
+            {activeSubTab === 'procurement' && (
+              <ProcurementPanel
+                procurement={procurementSchedule}
+                concreteGrade={concreteGrade}
+                masonryType={masonryType}
+                onChangeGrade={(grade) => updateProject({ ...project, concreteGrade: grade })}
+                onChangeMasonry={(mType) => updateProject({ ...project, masonryType: mType })}
+              />
+            )}
+
             {activeSubTab === 'steel' && (
               <div className="p-8 space-y-6">
                 <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
                   <div>
-                    <h3 className="text-xl font-black text-slate-900 tracking-tight">Structural Steel & BBS</h3>
+                    <h3 className="text-xl font-black text-slate-900 tracking-tight">Structural Steel & Schedule BBS</h3>
                     <p className="text-xs text-slate-500 font-medium mt-1">
-                      Component-weighted steel breakdown derived from measured footings, columns, beams, and slabs.
+                      IS 2502 cutting-length BBS when structural schedule tags exist, or IS 456 component-weighted fallback.
                     </p>
                   </div>
-                  <button
-                    onClick={() => setShowSteelManualModal(true)}
-                    className="bg-white border border-slate-200 text-slate-800 px-4 py-2.5 rounded-xl text-xs font-black hover:bg-slate-50 shadow-sm"
-                  >
-                    <Edit3 size={14} className="inline mr-1.5" /> Add Bar Mark
-                  </button>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      onClick={() => setShowScheduleModal(true)}
+                      className="bg-indigo-600 text-white px-4 py-2.5 rounded-xl text-xs font-black hover:bg-indigo-700 shadow-sm"
+                    >
+                      + Parse Schedule Spec
+                    </button>
+                    <button
+                      onClick={() => setShowSteelManualModal(true)}
+                      className="bg-white border border-slate-200 text-slate-800 px-4 py-2.5 rounded-xl text-xs font-black hover:bg-slate-50 shadow-sm"
+                    >
+                      <Edit3 size={14} className="inline mr-1.5" /> Add Bar Mark
+                    </button>
+                  </div>
                 </div>
+
+                {activeSchedules.length > 0 && (
+                  <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-2">
+                    <p className="text-[10px] font-black uppercase tracking-widest text-slate-500">
+                      Parsed Structural Schedule Specs ({activeSchedules.length})
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      {activeSchedules.map((sch) => (
+                        <span
+                          key={sch.id}
+                          className="px-3 py-1.5 bg-white border border-indigo-200 rounded-xl text-xs font-bold text-slate-800 shadow-xs"
+                        >
+                          <strong className="text-indigo-600">{sch.mark}</strong> ({sch.elementType}):{' '}
+                          {sch.widthMm && sch.depthMm ? `${sch.widthMm}×${sch.depthMm}mm` : ''}
+                          {sch.thicknessMm ? ` ${sch.thicknessMm}mm` : ''}
+                          {sch.mainBarCount && sch.mainBarDiaMm ? ` • ${sch.mainBarCount}-#${sch.mainBarDiaMm}mm` : ''}
+                          {sch.mainBarDiaMm && !sch.mainBarCount ? ` • #${sch.mainBarDiaMm}mm` : ''}
+                          {sch.spacingMm ? ` @${sch.spacingMm}mm` : ''}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {steelDetails.length === 0 ? (
                   <div className="p-12 text-center bg-slate-50 rounded-2xl border border-slate-200 text-sm text-slate-500">
@@ -1068,28 +1191,46 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
                     <table className="w-full text-left">
                       <thead className="bg-slate-50 border-b border-slate-200">
                         <tr>
-                          <th className="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">Bar Mark</th>
-                          <th className="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">Element</th>
-                          <th className="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest text-center">Dia</th>
-                          <th className="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest text-center">Spacing</th>
-                          <th className="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest text-center">Est. Run (m)</th>
-                          <th className="px-6 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest text-right">Net Wt (MT)</th>
+                          <th className="px-5 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">Bar Mark</th>
+                          <th className="px-5 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest">Element</th>
+                          <th className="px-5 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest text-center">Dia / Spacing</th>
+                          <th className="px-5 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest text-center">Bars</th>
+                          <th className="px-5 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest text-center">Est. Run (m)</th>
+                          <th className="px-5 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest text-center">Basis</th>
+                          <th className="px-5 py-4 text-[10px] font-black text-slate-400 uppercase tracking-widest text-right">Net Wt (MT)</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
                         {steelDetails.map((bar) => (
                           <tr key={bar.id} className="hover:bg-slate-50">
-                            <td className="px-6 py-4 text-sm font-black text-slate-900">
+                            <td className="px-5 py-4 text-sm font-black text-slate-900">
                               {bar.barMark}
                               {bar.reasoning && <p className="text-[11px] font-normal text-slate-400 mt-0.5">{bar.reasoning}</p>}
                             </td>
-                            <td className="px-6 py-4 text-xs font-bold text-slate-600">{bar.elementType || 'General'}</td>
-                            <td className="px-6 py-4 text-sm font-bold text-slate-600 text-center">{bar.diameter}mm</td>
-                            <td className="px-6 py-4 text-sm font-bold text-slate-600 text-center">{bar.spacing}mm c/c</td>
-                            <td className="px-6 py-4 text-xs font-mono text-slate-500 text-center">
+                            <td className="px-5 py-4 text-xs font-bold text-slate-600">{bar.elementType || 'General'}</td>
+                            <td className="px-5 py-4 text-xs font-bold text-slate-600 text-center">
+                              Ø{bar.diameter}mm {bar.spacing > 0 ? `@ ${bar.spacing}c/c` : '(Main)'}
+                            </td>
+                            <td className="px-5 py-4 text-xs font-mono text-slate-600 text-center">
+                              {bar.barCount ? bar.barCount.toLocaleString() : '—'}
+                            </td>
+                            <td className="px-5 py-4 text-xs font-mono text-slate-500 text-center">
                               {bar.cuttingLengthM ? `${bar.cuttingLengthM.toLocaleString()} m` : '—'}
                             </td>
-                            <td className="px-6 py-4 text-sm font-black text-indigo-600 text-right">{bar.totalWeight.toFixed(2)}</td>
+                            <td className="px-5 py-4 text-center">
+                              <span
+                                className={`text-[9px] font-black uppercase px-2 py-0.5 rounded-md ${
+                                  bar.dataSource === 'measured'
+                                    ? 'bg-emerald-100 text-emerald-700'
+                                    : bar.dataSource === 'manual'
+                                      ? 'bg-blue-100 text-blue-700'
+                                      : 'bg-amber-100 text-amber-700'
+                                }`}
+                              >
+                                {bar.dataSource === 'measured' ? 'Schedule BBS' : bar.dataSource || 'Ratio'}
+                              </span>
+                            </td>
+                            <td className="px-5 py-4 text-sm font-black text-indigo-600 text-right">{bar.totalWeight.toFixed(2)}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -1368,6 +1509,46 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
                 className="px-6 py-2.5 bg-slate-900 text-white rounded-xl text-xs font-black uppercase tracking-wider"
               >
                 Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Parse Structural Schedule Modal */}
+      {showScheduleModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-md">
+          <div className="bg-white w-full max-w-lg rounded-[2rem] overflow-hidden shadow-2xl">
+            <div className="p-6 border-b border-slate-100 flex items-center justify-between">
+              <div>
+                <h3 className="text-lg font-black text-slate-900">Parse Structural Schedule Specs</h3>
+                <p className="text-xs text-slate-500">
+                  Paste column, footing, beam, or slab bar callouts to recalculate IS 2502 BBS weights.
+                </p>
+              </div>
+              <button onClick={() => setShowScheduleModal(false)} className="text-slate-400 hover:text-indigo-600 p-2 bg-slate-50 rounded-xl">
+                <X size={18} />
+              </button>
+            </div>
+            <div className="p-6 space-y-3">
+              <textarea
+                rows={5}
+                value={newScheduleText}
+                onChange={(e) => setNewScheduleText(e.target.value)}
+                placeholder={`Examples (one per line):\nC1 300x450 8-#16 8@150\nF1 1800x1800x450 #12@150\nB1 230x450 4-#16 8@150\nS1 150 THK #10@150`}
+                className="w-full bg-slate-50 border border-slate-200 rounded-xl p-4 font-mono text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+            <div className="p-6 bg-slate-50 flex gap-3 border-t border-slate-100">
+              <button onClick={() => setShowScheduleModal(false)} className="flex-1 py-3 text-xs font-black text-slate-500 uppercase">
+                Cancel
+              </button>
+              <button
+                onClick={handleAddScheduleFromText}
+                disabled={!newScheduleText.trim()}
+                className="flex-1 py-3 text-xs font-black bg-indigo-600 text-white rounded-xl uppercase disabled:opacity-50"
+              >
+                Parse & Recalculate BBS
               </button>
             </div>
           </div>

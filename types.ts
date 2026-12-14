@@ -253,6 +253,7 @@ export interface ProjectRevision {
   analysisMode: 'dxf-deterministic' | 'dxf-hybrid-ai' | 'pdf-vector' | 'image-calibrated-ai' | 'demo';
   geometry?: ExtractedGeometry;
   layerMappings?: Record<string, CADLayerMapping>;
+  schedules?: StructuralScheduleEntry[];
   boq: BOQItem[];
   steelDetails: SteelDetail[];
   errors: DesignError[];
@@ -283,6 +284,83 @@ export interface RevisionDiffSummary {
   };
 }
 
+export type ConcreteGrade = 'M15' | 'M20' | 'M25' | 'M30';
+export type MasonryType = 'clay-brick' | 'aac-block';
+
+export interface StructuralScheduleEntry {
+  id: string;
+  mark: string;
+  elementType: 'Column' | 'Footing' | 'Beam' | 'Slab';
+  widthMm?: number;
+  depthMm?: number;
+  thicknessMm?: number;
+  mainBarCount?: number;
+  mainBarDiaMm?: number;
+  tieDiaMm?: number;
+  spacingMm?: number;
+  rawText: string;
+  source: 'cad-text' | 'ai-table' | 'manual';
+}
+
+export interface ProcurementMaterialItem {
+  id: string;
+  material: string;
+  specification: string;
+  netQuantity: number;
+  orderQuantity: number;
+  wastePercent: number;
+  unit: string;
+  altDisplay?: string;
+  formula: string;
+  sourceCategories: string[];
+}
+
+export interface RebarDiameterSummary {
+  diameterMm: number;
+  weightMT: number;
+  weightKg: number;
+  lengthM: number;
+  bundlesApprox: number;
+}
+
+export interface LaborEstimateItem {
+  trade: string;
+  manDays: number;
+  basis: string;
+}
+
+export interface ProcurementSchedule {
+  concreteGrade: ConcreteGrade;
+  masonryType: MasonryType;
+  materials: ProcurementMaterialItem[];
+  rebarByDiameter: RebarDiameterSummary[];
+  labor: LaborEstimateItem[];
+  totalConcreteM3: number;
+  totalSteelMT: number;
+}
+
+export type PlanTierId = 'free' | 'pro' | 'enterprise';
+
+export interface PlanDefinition {
+  id: PlanTierId;
+  name: string;
+  tagline: string;
+  priceINR: number;
+  priceUSD: number;
+  maxProjects: number | null;
+  features: string[];
+}
+
+export interface BillingSubscription {
+  planId: PlanTierId;
+  status: 'active' | 'trial' | 'past_due';
+  provider: 'local-sandbox' | 'stripe' | 'razorpay';
+  maxProjects: number | null;
+  updatedAt: Date;
+  renewsAt?: Date;
+  checkoutSessionId?: string;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -294,6 +372,8 @@ export interface Project {
   workingSpace?: number;
   slabThickness?: number;
   wallThickness?: number;
+  concreteGrade?: ConcreteGrade;
+  masonryType?: MasonryType;
   budget: number;
   currencySymbol?: string;
   rateCardId?: string;
@@ -303,6 +383,7 @@ export interface Project {
   drawingUrl?: string;
   boq?: BOQItem[];
   steelDetails?: SteelDetail[];
+  schedules?: StructuralScheduleEntry[];
   errors?: DesignError[];
   drawings?: DrawingFile[];
   revisions?: ProjectRevision[];

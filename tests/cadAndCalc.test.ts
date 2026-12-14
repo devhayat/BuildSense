@@ -3,11 +3,14 @@ import { parseDXF, parseDimensionValue } from '../services/dxfParser';
 import { buildSampleResidentialDXF } from '../services/sampleDxf';
 import {
   applyWhatIfPatch,
+  calculateMaterialProcurement,
   classifyPolygon,
   diffRevisions,
   extractWallsFromLines,
   generateFullTakeoff,
+  parseStructuralSchedulesFromTexts,
 } from '../services/calculationEngine';
+import { canCreateNewProject, getDefaultSubscription } from '../services/billing';
 import { DEFAULT_RATE_CARDS } from '../constants';
 import { ExtractedGeometry, ProjectRevision } from '../types';
 
@@ -63,13 +66,81 @@ describe('DXF Parser & Deterministic Calculation Engine', () => {
     expect(conc!.rate).toBe(DEFAULT_RATE_CARDS[0].rates.Concrete.rate);
     expect(conc!.total).toBeCloseTo(conc!.quantity * conc!.rate, 0);
 
-    // Formwork, Steel BBS, Brickwork (with opening deduction), Flooring all generated
+    // Formwork, Schedule-driven Steel BBS, Brickwork (with opening deduction), Flooring all generated
     expect(form?.quantity).toBeGreaterThan(0);
     expect(steel?.quantity).toBeGreaterThan(0);
-    expect(takeoff.steelDetails.length).toBe(4);
+    expect(steel?.dataSource).toBe('measured');
+    expect(takeoff.schedules.length).toBe(12); // C1..C9, F1, B1, S1
+    expect(takeoff.schedules.filter((s) => s.mainBarDiaMm).length).toBe(4);
+    expect(takeoff.steelDetails.length).toBe(6); // F1-MESH, C1-MAIN, C1-TIES, B1-LONG, B1-STIRRUP, S1-MAT
+    expect(takeoff.steelDetails.every((s) => s.dataSource === 'measured')).toBe(true);
     expect(brick?.quantity).toBeGreaterThan(0);
     expect(brick?.derivation?.steps.some((s) => s.result < 0)).toBe(true); // openings deducted!
     expect(flooring?.quantity).toBe(432); // 12m * 9m * 4 floors
+  });
+
+  it('parses structural schedule callouts, calculates material procurement, and detects schedule/plan mismatches', () => {
+    const schedules = parseStructuralSchedulesFromTexts([
+      { id: 't1', layer: 'A-ANNO', text: 'C1 300x450 8-#16 8@150', position: { x: 0, y: 0 } },
+      { id: 't2', layer: 'A-ANNO', text: 'C2 230x450 2-#10 8@350', position: { x: 1, y: 0 } },
+      { id: 't3', layer: 'A-ANNO', text: 'F1 1800x1800x450 #12@150', position: { x: 0, y: 0 } },
+    ]);
+
+    expect(schedules.find((s) => s.mark === 'C1')).toMatchObject({
+      elementType: 'Column',
+      widthMm: 300,
+      depthMm: 450,
+      mainBarCount: 8,
+      mainBarDiaMm: 16,
+      tieDiaMm: 8,
+      spacingMm: 150,
+    });
+
+    const dxfContent = buildSampleResidentialDXF();
+    const geometry = parseDXF(dxfContent);
+    const takeoff = generateFullTakeoff(geometry, {
+      buildingType: 'Residential',
+      floors: 4,
+      floorHeight: 3.0,
+      rateCard: DEFAULT_RATE_CARDS[0],
+      schedules,
+    });
+
+    // IS 456 errors caught for C2 (<12mm bar, <4 bars, >300mm spacing)
+    expect(takeoff.errors.some((e) => e.id === 'err_sch_col_dia_C2')).toBe(true);
+    expect(takeoff.errors.some((e) => e.id === 'err_sch_col_cnt_C2')).toBe(true);
+    expect(takeoff.errors.some((e) => e.id === 'err_sch_spacing_C2')).toBe(true);
+
+    const procClay = calculateMaterialProcurement({
+      boq: takeoff.boq,
+      steelDetails: takeoff.steelDetails,
+      concreteGrade: 'M25',
+      masonryType: 'clay-brick',
+      wallThicknessM: 0.23,
+    });
+
+    expect(procClay.materials.some((m) => m.id === 'mat_cement' && m.orderQuantity > 500)).toBe(true);
+    expect(procClay.materials.some((m) => m.id === 'mat_sand' && m.orderQuantity > 0)).toBe(true);
+    expect(procClay.materials.some((m) => m.id === 'mat_agg' && m.orderQuantity > 0)).toBe(true);
+    expect(procClay.materials.some((m) => m.id === 'mat_bricks' && m.orderQuantity > 1000)).toBe(true);
+    expect(procClay.rebarByDiameter.some((r) => r.diameterMm === 16)).toBe(true);
+    expect(procClay.rebarByDiameter.some((r) => r.diameterMm === 8)).toBe(true);
+    expect(procClay.labor.length).toBeGreaterThanOrEqual(4);
+
+    const procAac = calculateMaterialProcurement({
+      boq: takeoff.boq,
+      steelDetails: takeoff.steelDetails,
+      concreteGrade: 'M25',
+      masonryType: 'aac-block',
+      wallThicknessM: 0.2,
+    });
+    expect(procAac.materials.some((m) => m.id === 'mat_aac' && m.orderQuantity > 0)).toBe(true);
+
+    // Billing quota gating test
+    const trial = getDefaultSubscription();
+    expect(canCreateNewProject(trial, 2).allowed).toBe(true);
+    expect(canCreateNewProject(trial, 3).allowed).toBe(false);
+    expect(canCreateNewProject({ ...trial, planId: 'pro', maxProjects: null }, 25).allowed).toBe(true);
   });
 
   it('classifies L-shaped walls and large footings (> 4 m²) accurately without misclassifying as slab', () => {

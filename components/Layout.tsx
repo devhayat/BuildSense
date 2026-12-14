@@ -1,13 +1,16 @@
 import React from 'react';
 import { NAV_ITEMS, getRoleTheme } from '../constants';
-import { AuthUser, UserRole } from '../types';
-import { HardHat, LogOut, Briefcase, GraduationCap, ShieldCheck, Cloud, Database } from 'lucide-react';
+import { AuthUser, BillingSubscription, UserRole } from '../types';
+import { HardHat, LogOut, Briefcase, GraduationCap, ShieldCheck, Cloud, Database, Sparkles } from 'lucide-react';
 
 interface LayoutProps {
   children: React.ReactNode;
   activeTab: string;
   onTabChange: (id: string) => void;
   user: AuthUser;
+  subscription: BillingSubscription;
+  nonDemoProjectCount: number;
+  onOpenUpgrade: () => void;
   onRoleChange: (role: UserRole) => void;
   onLogout: () => void;
 }
@@ -17,6 +20,9 @@ export const Layout: React.FC<LayoutProps> = ({
   activeTab,
   onTabChange,
   user,
+  subscription,
+  nonDemoProjectCount,
+  onOpenUpgrade,
   onRoleChange,
   onLogout,
 }) => {
@@ -99,6 +105,22 @@ export const Layout: React.FC<LayoutProps> = ({
                 </button>
               ))}
             </div>
+
+            <button
+              onClick={onOpenUpgrade}
+              className={`flex items-center gap-1.5 text-xs font-black px-3 py-1.5 rounded-xl border transition-colors ${
+                subscription.planId === 'free'
+                  ? 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100'
+                  : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+              }`}
+            >
+              <Sparkles size={13} />
+              <span>
+                {subscription.planId === 'free'
+                  ? `Trial (${nonDemoProjectCount}/${subscription.maxProjects ?? 3}) • Upgrade`
+                  : `${subscription.planId.toUpperCase()} Plan`}
+              </span>
+            </button>
 
             <div className="flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-xl bg-slate-100 text-slate-600">
               {user.authMode === 'firebase' ? (

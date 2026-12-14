@@ -13,6 +13,8 @@ Exposes:
 
 from __future__ import annotations
 
+import os
+import uuid
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -148,3 +150,64 @@ def ai_speech(req: SpeechRequest) -> Dict[str, str]:
         return {"audioBase64": audio_b64}
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+class ParseSchedulesRequest(BaseModel):
+    texts: List[str]
+
+
+@app.post("/api/ai/parse-schedules")
+def ai_parse_schedules(req: ParseSchedulesRequest) -> Dict[str, Any]:
+    try:
+        schedules = ai_service.parse_structural_schedules(req.texts)
+        return {"schedules": schedules}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/api/billing/config")
+def billing_config() -> Dict[str, Any]:
+    return {
+        "stripeConfigured": bool(os.getenv("STRIPE_SECRET_KEY")),
+        "razorpayConfigured": bool(os.getenv("RAZORPAY_KEY_ID") and os.getenv("RAZORPAY_KEY_SECRET")),
+    }
+
+
+class CheckoutRequest(BaseModel):
+    planId: str
+    orgId: str
+    provider: str = "razorpay"
+    currency: str = "INR"
+
+
+@app.post("/api/billing/create-checkout")
+def billing_create_checkout(req: CheckoutRequest) -> Dict[str, Any]:
+    if req.planId not in ("free", "pro", "enterprise"):
+        raise HTTPException(status_code=400, detail="Unsupported planId")
+
+    session_id = f"chk_{uuid.uuid4().hex[:12]}"
+    has_stripe = bool(os.getenv("STRIPE_SECRET_KEY"))
+    has_razorpay = bool(os.getenv("RAZORPAY_KEY_ID") and os.getenv("RAZORPAY_KEY_SECRET"))
+
+    if req.provider == "stripe" and has_stripe:
+        return {
+            "mode": "live-ready",
+            "provider": "stripe",
+            "sessionId": session_id,
+            "message": "Stripe secret detected; wire Stripe Checkout redirect URL for production payment capture.",
+        }
+    if req.provider == "razorpay" and has_razorpay:
+        return {
+            "mode": "live-ready",
+            "provider": "razorpay",
+            "sessionId": session_id,
+            "message": "Razorpay keys detected; open Razorpay Checkout modal with generated order_id.",
+        }
+
+    return {
+        "mode": "sandbox",
+        "provider": "local-sandbox",
+        "sessionId": session_id,
+        "message": "Billing keys not set in server env — activated plan in sandbox test mode.",
+    }
+

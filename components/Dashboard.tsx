@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { Project, UserRole, ProjectTemplate, RateCard } from '../types';
+import { Project, UserRole, ProjectTemplate, RateCard, BillingSubscription } from '../types';
+import { canCreateNewProject } from '../services/billing';
 import {
   Plus,
   MapPin,
@@ -22,6 +23,8 @@ interface DashboardProps {
   projects: Project[];
   templates: ProjectTemplate[];
   rateCards: RateCard[];
+  subscription: BillingSubscription;
+  onRequestUpgrade: (reason?: string) => void;
   defaultCurrency: string;
   defaultRateCardId: string;
   onSelectProject: (id: string) => void;
@@ -35,6 +38,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
   projects,
   templates,
   rateCards,
+  subscription,
+  onRequestUpgrade,
   defaultCurrency,
   defaultRateCardId,
   onSelectProject,
@@ -109,6 +114,13 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
   const handleCreateProject = () => {
     if (!newProjectForm.name.trim()) return;
+    const realCount = projects.filter((p) => !p.isDemoData).length;
+    const gate = canCreateNewProject(subscription, realCount);
+    if (!gate.allowed) {
+      setShowNewProjectModal(false);
+      onRequestUpgrade(gate.reason);
+      return;
+    }
     const chosenCard = rateCards.find((r) => r.id === newProjectForm.rateCardId) || rateCards[0];
     const prj: Project = {
       id: `prj_${Date.now()}`,
@@ -144,6 +156,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
   };
 
   const handleDeployTemplate = (template: ProjectTemplate) => {
+    const realCount = projects.filter((p) => !p.isDemoData).length;
+    const gate = canCreateNewProject(subscription, realCount);
+    if (!gate.allowed) {
+      onRequestUpgrade(gate.reason);
+      return;
+    }
     const chosenCard = rateCards.find((r) => r.id === defaultRateCardId) || rateCards[0];
     const newPrj: Project = {
       id: `prj_${Date.now()}`,

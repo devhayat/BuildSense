@@ -58,7 +58,7 @@ export function buildSampleResidentialDXF(): string {
 
   // Slab footprint (12m x 9m)
   entities.push(dxfRect('S-SLAB', 0, 0, 12000, 9000));
-  entities.push(dxfText('A-ANNO', 5200, 4500, 'S1 150 THK SLAB'));
+  entities.push(dxfText('A-ANNO', 5200, 4500, 'S1 150 THK #10@150'));
 
   // 3x3 Grid of Columns (300x450mm via INSERT block) + Footings (1800x1800mm)
   const xs = [0, 6000, 12000];
@@ -68,10 +68,12 @@ export function buildSampleResidentialDXF(): string {
     for (const gy of ys) {
       entities.push(dxfRect('S-FOOTING', gx - 900, gy - 900, 1800, 1800));
       entities.push(dxfInsert('S-COL', 'COL_300X450', gx, gy));
-      entities.push(dxfText('A-ANNO', gx + 250, gy + 250, `C${colIdx} 300x450`));
+      entities.push(dxfText('A-ANNO', gx + 250, gy + 250, colIdx === 1 ? 'C1 300x450 8-#16 8@150' : `C${colIdx} 300x450`));
       colIdx++;
     }
   }
+  entities.push(dxfText('A-ANNO', 200, -1400, 'F1 1800x1800x450 #12@150'));
+  entities.push(dxfText('A-ANNO', 3500, -500, 'B1 230x450 4-#16 8@150'));
 
   // Primary Perimeter & Internal Beams (230mm wide strips)
   entities.push(dxfRect('S-BEAM', 0, -115, 12000, 230));

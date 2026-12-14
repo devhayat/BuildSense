@@ -6,7 +6,7 @@
  */
 
 import ExcelJS from 'exceljs';
-import { BOQItem, DesignError, Project, SteelDetail } from '../types';
+import { BOQItem, DesignError, ProcurementSchedule, Project, SteelDetail } from '../types';
 
 function triggerDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -25,6 +25,7 @@ export async function exportProjectExcel(
   steelDetails: SteelDetail[],
   errors: DesignError[],
   currencySymbol: string,
+  procurement?: ProcurementSchedule,
 ): Promise<void> {
   const wb = new ExcelJS.Workbook();
   wb.creator = 'BuildSense AI';
@@ -159,6 +160,47 @@ export async function exportProjectExcel(
     errors.forEach((e) => errSheet.addRow(e));
   }
 
+  // Sheet 6: Material & Rebar Procurement Schedule
+  if (procurement && (procurement.materials.length > 0 || procurement.rebarByDiameter.length > 0)) {
+    const procSheet = wb.addWorksheet('Material Procurement');
+    procSheet.columns = [
+      { header: 'Material / Rebar', key: 'material', width: 32 },
+      { header: 'Specification', key: 'specification', width: 38 },
+      { header: 'Net Qty', key: 'netQuantity', width: 14 },
+      { header: 'Waste %', key: 'wastePercent', width: 12 },
+      { header: 'Order Qty', key: 'orderQuantity', width: 14 },
+      { header: 'Unit', key: 'unit', width: 12 },
+      { header: 'Alternate / Notes', key: 'altDisplay', width: 26 },
+      { header: 'Formula', key: 'formula', width: 44 },
+    ];
+    procSheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    procSheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF065F46' } };
+    procurement.materials.forEach((m) => procSheet.addRow(m));
+
+    if (procurement.rebarByDiameter.length > 0) {
+      procSheet.addRow({});
+      const hdr = procSheet.addRow({
+        material: 'REBAR ORDER BY DIAMETER (+5%)',
+        specification: 'Length (m)',
+        netQuantity: 'Weight (kg)',
+        wastePercent: 'Bundles (~50kg)',
+        orderQuantity: 'Order (MT)',
+        unit: 'Unit',
+      });
+      hdr.font = { bold: true };
+      procurement.rebarByDiameter.forEach((r) => {
+        procSheet.addRow({
+          material: `Fe500D Ø${r.diameterMm}mm TMT`,
+          specification: `${r.lengthM} m`,
+          netQuantity: r.weightKg,
+          wastePercent: r.bundlesApprox,
+          orderQuantity: r.weightMT,
+          unit: 'MT',
+        });
+      });
+    }
+  }
+
   const buffer = await wb.xlsx.writeBuffer();
   const blob = new Blob([buffer], {
     type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -220,6 +262,7 @@ export function printProjectPDFReport(
   steelDetails: SteelDetail[],
   errors: DesignError[],
   currencySymbol: string,
+  procurement?: ProcurementSchedule,
 ): void {
   const win = window.open('', '_blank', 'width=1024,height=768');
   if (!win) {
@@ -269,6 +312,18 @@ export function printProjectPDFReport(
     )
     .join('');
 
+  const procRows = (procurement?.materials || [])
+    .map(
+      (m) => `
+      <tr>
+        <td><strong>${escapeHtml(m.material)}</strong><br/><small style="color:#475569">${escapeHtml(m.specification)}</small></td>
+        <td style="text-align:right">${m.netQuantity.toLocaleString()} ${escapeHtml(m.unit)}</td>
+        <td style="text-align:center">+${m.wastePercent}%</td>
+        <td style="text-align:right"><strong>${m.orderQuantity.toLocaleString()} ${escapeHtml(m.unit)}</strong></td>
+      </tr>`,
+    )
+    .join('');
+
   win.document.write(`<!DOCTYPE html>
   <html>
     <head>
@@ -305,9 +360,16 @@ export function printProjectPDFReport(
           : ''
       }
       ${
+        procRows
+          ? `<h2>3. Material Procurement Schedule (${escapeHtml(procurement?.concreteGrade)})</h2>
+             <table><thead><tr><th>Material</th><th>Net Qty</th><th>Waste</th><th>Order Qty</th></tr></thead>
+             <tbody>${procRows}</tbody></table>`
+          : ''
+      }
+      ${
         errors.length > 0
-          ? `<h2>3. Design & Geometric Audit Findings (${errors.length})</h2><ul>${errRows}</ul>`
-          : '<h2>3. Design & Geometric Audit</h2><p>No geometric or code anomalies flagged.</p>'
+          ? `<h2>4. Design & Geometric Audit Findings (${errors.length})</h2><ul>${errRows}</ul>`
+          : '<h2>4. Design & Geometric Audit</h2><p>No geometric or code anomalies flagged.</p>'
       }
       <script>window.onload = () => { window.print(); };</script>
     </body>

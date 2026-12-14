@@ -5,8 +5,14 @@ import { Dashboard } from './components/Dashboard';
 import { ProjectDetails } from './components/ProjectDetails';
 import { MentorBot } from './components/MentorBot';
 import { Settings } from './components/Settings';
-import { AuthUser, Project, UserRole, ProjectTemplate, RateCard } from './types';
+import { UpgradeModal } from './components/UpgradeModal';
+import { AuthUser, BillingSubscription, PlanTierId, Project, UserRole, ProjectTemplate, RateCard } from './types';
 import { DEFAULT_RATE_CARDS, MOCK_PROJECTS, MOCK_TEMPLATES } from './constants';
+import {
+  activatePlanCheckout,
+  getDefaultSubscription,
+  loadBillingSubscription,
+} from './services/billing';
 import {
   AppSettings,
   deleteProjectRecord,
@@ -33,6 +39,9 @@ const App: React.FC = () => {
   const [templates, setTemplates] = useState<ProjectTemplate[]>(() => loadTemplates() || MOCK_TEMPLATES);
   const [rateCards, setRateCards] = useState<RateCard[]>(() => loadRateCards() || DEFAULT_RATE_CARDS);
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
+  const [subscription, setSubscription] = useState<BillingSubscription>(() => getDefaultSubscription());
+  const [showUpgradeModal, setShowUpgradeModal] = useState(false);
+  const [upgradeNotice, setUpgradeNotice] = useState<string | null>(null);
 
   useEffect(() => {
     const unsub = subscribeAuth((authUser) => {
@@ -51,6 +60,7 @@ const App: React.FC = () => {
         setProjects(MOCK_PROJECTS);
       }
     });
+    loadBillingSubscription(user).then(setSubscription);
   }, [user]);
 
   useEffect(() => {
@@ -171,6 +181,11 @@ const App: React.FC = () => {
             projects={projects}
             templates={templates}
             rateCards={rateCards}
+            subscription={subscription}
+            onRequestUpgrade={(reason) => {
+              setUpgradeNotice(reason || null);
+              setShowUpgradeModal(true);
+            }}
             defaultCurrency={settings.currencySymbol}
             defaultRateCardId={settings.activeRateCardId}
             onSelectProject={handleProjectSelect}
@@ -208,10 +223,16 @@ const App: React.FC = () => {
             rateCards={rateCards}
             onUpdateRateCards={setRateCards}
             user={user}
+            subscription={subscription}
+            onOpenUpgrade={() => {
+              setUpgradeNotice(null);
+              setShowUpgradeModal(true);
+            }}
             onResetWorkspace={() => {
               setProjects(MOCK_PROJECTS);
               setRateCards(DEFAULT_RATE_CARDS);
               setTemplates(MOCK_TEMPLATES);
+              setSubscription(getDefaultSubscription());
             }}
           />
         );
@@ -220,17 +241,37 @@ const App: React.FC = () => {
     }
   };
 
+  const nonDemoProjectCount = projects.filter((p) => !p.isDemoData).length;
+
+  const handleSelectPlan = async (planId: PlanTierId, provider: 'razorpay' | 'stripe') => {
+    const res = await activatePlanCheckout(user, planId, provider);
+    setSubscription(res.subscription);
+  };
+
   return (
     <ErrorBoundary fallbackTitle="Application error">
       <Layout
         activeTab={activeTab}
         onTabChange={setActiveTab}
         user={user}
+        subscription={subscription}
+        nonDemoProjectCount={nonDemoProjectCount}
+        onOpenUpgrade={() => {
+          setUpgradeNotice(null);
+          setShowUpgradeModal(true);
+        }}
         onRoleChange={handleRoleChange}
         onLogout={handleLogout}
       >
         <ErrorBoundary fallbackTitle="Page rendering error">{renderContent()}</ErrorBoundary>
       </Layout>
+      <UpgradeModal
+        isOpen={showUpgradeModal}
+        onClose={() => setShowUpgradeModal(false)}
+        subscription={subscription}
+        onSelectPlan={handleSelectPlan}
+        notice={upgradeNotice}
+      />
     </ErrorBoundary>
   );
 };

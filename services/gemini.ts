@@ -6,7 +6,7 @@
  * falling back to fake numbers.
  */
 
-import { BOQItem, CADLayerMapping, ChatMessage, DesignError, LayerStat, WhatIfPatch } from '../types';
+import { BOQItem, CADLayerMapping, ChatMessage, DesignError, LayerStat, StructuralScheduleEntry, WhatIfPatch } from '../types';
 
 async function postJson<T>(url: string, body: unknown): Promise<T> {
   const res = await fetch(url, {
@@ -113,5 +113,12 @@ export const geminiService = {
   async generateSpeech(text: string): Promise<string> {
     const data = await postJson<{ audioBase64: string }>('/api/ai/speech', { text });
     return data.audioBase64 || '';
+  },
+
+  async parseSchedules(texts: string[]): Promise<StructuralScheduleEntry[]> {
+    const data = await postJson<{ schedules: StructuralScheduleEntry[] }>('/api/ai/parse-schedules', {
+      texts,
+    });
+    return data.schedules || [];
   },
 };

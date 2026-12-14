@@ -1,6 +1,6 @@
 import React from 'react';
 import { LayoutGrid, FileText, Users, Settings } from 'lucide-react';
-import { Project, BOQItem, ProjectTemplate, SteelDetail, RateCard, UserRole } from './types';
+import { Project, BOQItem, ProjectTemplate, SteelDetail, RateCard, UserRole, PlanDefinition } from './types';
 
 export const NAV_ITEMS = [
   { id: 'dashboard', label: 'Dashboard', icon: <LayoutGrid className="w-5 h-5" /> },
@@ -247,5 +247,51 @@ export const MOCK_STEEL_DETAILS: SteelDetail[] = [
     shape: 'L-Bent',
     totalWeight: 2.8,
     dataSource: 'demo',
+  },
+];
+
+export const PLAN_CATALOG: PlanDefinition[] = [
+  {
+    id: 'free',
+    name: 'Starter Trial',
+    tagline: 'Test deterministic DXF & PDF takeoff on small jobs',
+    priceINR: 0,
+    priceUSD: 0,
+    maxProjects: 3,
+    features: [
+      'Up to 3 active CAD projects',
+      'Deterministic DXF & PDF quantity takeoff',
+      '2D interactive CAD verification canvas',
+      'Basic CSV & JSON export',
+    ],
+  },
+  {
+    id: 'pro',
+    name: 'Contractor Pro',
+    tagline: 'Built for tendering teams, QS consultants & contractors',
+    priceINR: 2999,
+    priceUSD: 49,
+    maxProjects: null,
+    features: [
+      'Unlimited CAD projects & drawing revisions',
+      'Material procurement (Cement, Sand, Aggregate, Rebar by dia)',
+      'Schedule-driven BBS + Plan-vs-Schedule audit',
+      'Multi-sheet Excel (.xlsx) with live formulas & PDF Bid Reports',
+      'CAD Revision Diff (Rev 1 vs Rev 2) & AI Engineering Mentor',
+    ],
+  },
+  {
+    id: 'enterprise',
+    name: 'Enterprise Firm',
+    tagline: 'Multi-engineer teams, custom DSR rate cards & DWG cloud',
+    priceINR: 8999,
+    priceUSD: 149,
+    maxProjects: null,
+    features: [
+      'Everything in Contractor Pro',
+      'Shared company Rate Cards & Firebase multi-user orgs',
+      'Server-side .DWG conversion & batch tender workflows',
+      'Priority engineering support & API access',
+    ],
   },
 ];

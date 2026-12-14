@@ -33,6 +33,10 @@ service cloud.firestore {
       match /templates/{templateId} {
         allow read, write: if isOrgMember(orgId);
       }
+
+      match /billing/{docId} {
+        allow read, write: if isOrgMember(orgId);
+      }
     }
   }
 }
