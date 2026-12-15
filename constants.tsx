@@ -1,3 +1,9 @@
+/**
+ * BuildSense Application Constants
+ *
+ * Centralizes navigation definitions, static Tailwind role themes, default
+ * regional rate cards, SaaS plan tiers, and explicitly labeled demo presets.
+ */
 import React from 'react';
 import { LayoutGrid, FileText, Users, Settings } from 'lucide-react';
 import { Project, BOQItem, ProjectTemplate, SteelDetail, RateCard, UserRole, PlanDefinition } from './types';

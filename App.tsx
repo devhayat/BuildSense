@@ -1,3 +1,9 @@
+/**
+ * BuildSense AI Root Application Shell
+ *
+ * Coordinates authentication state, Firebase/local persistence, subscription
+ * plan state, and workspace navigation across Dashboard, CAD Takeoff, Mentor, and Settings.
+ */
 import React, { useState, useEffect, useCallback } from 'react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Layout } from './components/Layout';
