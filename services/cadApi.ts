@@ -8,13 +8,39 @@
  * - .PNG / .JPG: Reads image locally + supports 2-point scale calibration & optional AI estimation.
  */
 
-import { DrawingUnit, ExtractedGeometry } from '../types';
+import { DrawingUnit, ExtractedGeometry, PDFPageSummary } from '../types';
 import { readDXFFile } from './dxfParser';
 
 export interface BackendHealth {
   status: string;
   aiConfigured: boolean;
   dwgConverterAvailable: boolean;
+}
+
+export async function inspectPDFPages(
+  file: File,
+): Promise<{ pageCount: number; pages: PDFPageSummary[] }> {
+  const form = new FormData();
+  form.append('file', file);
+  let res: Response;
+  try {
+    res = await fetch('/api/cad/pdf-pages', { method: 'POST', body: form });
+  } catch {
+    throw new Error(
+      'Inspecting multi-page PDF drawings requires the BuildSense Python CAD backend (run "npm run dev" or "npm run dev:backend").',
+    );
+  }
+  if (!res.ok) {
+    let detail = `PDF inspection failed (${res.status})`;
+    try {
+      const err = await res.json();
+      detail = err.detail || detail;
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+  return res.json();
 }
 
 export async function checkBackendHealth(): Promise<BackendHealth | null> {
@@ -40,6 +66,7 @@ export async function parseCADUpload(
   options?: {
     unitOverride?: Exclude<DrawingUnit, 'unknown'>;
     pdfScaleRatio?: number;
+    pageIndex?: number;
   },
 ): Promise<{
   fileType: 'dxf' | 'dwg' | 'pdf' | 'image';
@@ -64,6 +91,7 @@ export async function parseCADUpload(
     form.append('file', file);
     if (options?.unitOverride) form.append('unitOverride', options.unitOverride);
     if (options?.pdfScaleRatio) form.append('pdfScaleRatio', String(options.pdfScaleRatio));
+    if (options?.pageIndex !== undefined) form.append('pageIndex', String(options.pageIndex));
 
     const res = await fetch('/api/cad/parse', { method: 'POST', body: form });
     if (res.ok) {

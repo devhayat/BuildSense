@@ -48,6 +48,7 @@ async def parse_cad_file(
     file: UploadFile = File(...),
     unitOverride: Optional[str] = Form(default=None),
     pdfScaleRatio: Optional[float] = Form(default=None),
+    pageIndex: int = Form(default=0),
 ) -> Dict[str, Any]:
     filename = (file.filename or "drawing").lower()
     raw = await file.read()
@@ -60,7 +61,7 @@ async def parse_cad_file(
         if filename.endswith(".dwg"):
             return cad_processor.parse_dwg_bytes(raw, file.filename or "drawing.dwg", unit_override=unitOverride)
         if filename.endswith(".pdf"):
-            return cad_processor.parse_pdf_bytes(raw, drawing_scale_ratio=pdfScaleRatio)
+            return cad_processor.parse_pdf_bytes(raw, page_index=pageIndex, drawing_scale_ratio=pdfScaleRatio)
         raise HTTPException(status_code=400, detail=f"Unsupported CAD format for /api/cad/parse: {filename}")
     except cad_processor.DWGConverterMissingError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -68,6 +69,20 @@ async def parse_cad_file(
         raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"CAD parsing error: {exc}") from exc
+
+
+@app.post("/api/cad/pdf-pages")
+async def inspect_pdf(file: UploadFile = File(...)) -> Dict[str, Any]:
+    filename = (file.filename or "drawing.pdf").lower()
+    if not filename.endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only .pdf files are supported by /api/cad/pdf-pages.")
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Uploaded PDF is empty.")
+    try:
+        return cad_processor.inspect_pdf_pages(raw)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"PDF inspection error: {exc}") from exc
 
 
 class ClassifyLayersRequest(BaseModel):

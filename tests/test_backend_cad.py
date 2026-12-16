@@ -77,6 +77,42 @@ def test_pdf_vector_extraction_and_preview():
     assert res["previewImageDataUrl"].startswith("data:image/png;base64,")
 
 
+def test_multipage_pdf_inspection_and_sheet_selection():
+    doc = fitz.open()
+    for idx, title in enumerate(["FOUNDATION PLAN", "TYPICAL FLOOR PLAN", "COLUMN SCHEDULE"]):
+        page = doc.new_page(width=600, height=400)
+        page.insert_text((50, 40), f"SHEET {idx + 1}: {title}")
+        for k in range(idx + 3):
+            page.draw_rect(fitz.Rect(50 + k * 25, 80, 70 + k * 25, 160))
+        if idx == 1:
+            for j in range(10):
+                page.draw_line(fitz.Point(60, 200 + j * 10), fitz.Point(300, 200 + j * 10))
+    pdf_bytes = doc.tobytes()
+
+    r_pages = client.post(
+        "/api/cad/pdf-pages",
+        files={"file": ("set.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert r_pages.status_code == 200
+    data = r_pages.json()
+    assert data["pageCount"] == 3
+    assert len(data["pages"]) == 3
+    assert "FOUNDATION PLAN" in data["pages"][0]["snippet"]
+    assert data["pages"][1]["isLikelyVector"] is True
+    assert data["pages"][1]["thumbnailDataUrl"].startswith("data:image/png;base64,")
+
+    r_sheet2 = client.post(
+        "/api/cad/parse",
+        files={"file": ("set.pdf", pdf_bytes, "application/pdf")},
+        data={"pageIndex": "1", "pdfScaleRatio": "50"},
+    )
+    assert r_sheet2.status_code == 200
+    parsed = r_sheet2.json()
+    assert parsed["pageIndex"] == 1
+    assert parsed["pageCount"] == 3
+    assert any("TYPICAL FLOOR PLAN" in t["text"] for t in parsed["texts"])
+
+
 def test_fastapi_health_and_cad_endpoints():
     r = client.get("/api/health")
     assert r.status_code == 200

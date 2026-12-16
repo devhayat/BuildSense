@@ -689,6 +689,8 @@ def parse_pdf_bytes(
         "scaleToMeters": scale_to_meters,
         "previewImageDataUrl": preview_data_url,
         "sourceFormat": "pdf-vector" if is_vector else "pdf-raster",
+        "pageIndex": idx,
+        "pageCount": doc.page_count,
         "stats": {
             "totalEntities": len(lines) + len(polygons) + len(texts),
             "blocksExpanded": 0,
@@ -698,4 +700,40 @@ def parse_pdf_bytes(
             "totalTexts": len(texts),
             "boundingBox": bbox,
         },
+    }
+
+
+def inspect_pdf_pages(data: bytes, max_pages: int = 24) -> Dict[str, Any]:
+    """
+    Return lightweight sheet summaries + thumbnails for multi-page PDF drawings
+    so engineers can select which floor/foundation/schedule sheet to analyze.
+    """
+    doc = fitz.open(stream=data, filetype="pdf")
+    if doc.page_count == 0:
+        raise ValueError("PDF contains zero pages.")
+
+    pages: List[Dict[str, Any]] = []
+    limit = min(doc.page_count, max_pages)
+    for idx in range(limit):
+        page = doc[idx]
+        drawings = page.get_drawings()
+        vector_count = sum(len(d.get("items", [])) for d in drawings)
+        raw_text = re.sub(r"\s+", " ", (page.get_text("text") or "")).strip()
+        snippet = raw_text[:90] if raw_text else f"Sheet {idx + 1}"
+        pix = page.get_pixmap(dpi=48)
+        thumb_b64 = base64.b64encode(pix.tobytes("png")).decode("ascii")
+        pages.append({
+            "pageIndex": idx,
+            "label": f"Sheet {idx + 1}",
+            "widthPt": round(float(page.rect.width), 1),
+            "heightPt": round(float(page.rect.height), 1),
+            "vectorCount": vector_count,
+            "isLikelyVector": vector_count >= 8,
+            "snippet": snippet,
+            "thumbnailDataUrl": f"data:image/png;base64,{thumb_b64}",
+        })
+
+    return {
+        "pageCount": doc.page_count,
+        "pages": pages,
     }

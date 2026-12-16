@@ -219,6 +219,8 @@ export interface ExtractedGeometry {
   previewImageDataUrl?: string;
   /** Real-world width/height in drawing coordinates if from PDF */
   sourceFormat?: 'dxf' | 'dwg' | 'pdf-vector' | 'pdf-raster' | 'image';
+  pageIndex?: number;
+  pageCount?: number;
   stats: {
     totalEntities: number;
     blocksExpanded: number;
@@ -233,6 +235,17 @@ export interface ExtractedGeometry {
 // ============================================================
 // PROJECT, REVISIONS & SIMULATIONS
 // ============================================================
+
+export interface PDFPageSummary {
+  pageIndex: number;
+  label: string;
+  widthPt: number;
+  heightPt: number;
+  vectorCount: number;
+  isLikelyVector: boolean;
+  snippet: string;
+  thumbnailDataUrl: string;
+}
 
 export interface DrawingFile {
   id: string;

@@ -7,6 +7,7 @@ import {
   ElementClassification,
   ExtractedGeometry,
   MasonryType,
+  PDFPageSummary,
   Project,
   ProjectRevision,
   RateCard,
@@ -49,7 +50,7 @@ import { CADViewer } from './CADViewer';
 import { ProcurementPanel } from './ProcurementPanel';
 import { geminiService, decodeBase64, decodeAudioData } from '../services/gemini';
 import { DEFAULT_RATE_CARDS, MOCK_BOQ, MOCK_STEEL_DETAILS, getRoleTheme } from '../constants';
-import { parseCADUpload } from '../services/cadApi';
+import { parseCADUpload, inspectPDFPages } from '../services/cadApi';
 import { getScaleToMeters } from '../services/dxfParser';
 import { buildSampleResidentialDXF } from '../services/sampleDxf';
 import {
@@ -103,6 +104,9 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
   const [showScheduleModal, setShowScheduleModal] = useState(false);
   const [newScheduleText, setNewScheduleText] = useState('');
   const [showLayerModal, setShowLayerModal] = useState(false);
+  const [pendingPdfFile, setPendingPdfFile] = useState<File | null>(null);
+  const [pdfPages, setPdfPages] = useState<PDFPageSummary[]>([]);
+  const [pdfScaleChoice, setPdfScaleChoice] = useState<string>('auto');
 
   const [exportOptions, setExportOptions] = useState({
     format: 'xlsx',
@@ -303,7 +307,12 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
   // ============================================================
   const runCADIngestion = async (
     file: File,
-    options?: { calibratedNote?: string; unitOverride?: Exclude<DrawingUnit, 'unknown'> },
+    options?: {
+      calibratedNote?: string;
+      unitOverride?: Exclude<DrawingUnit, 'unknown'>;
+      pageIndex?: number;
+      pdfScaleRatio?: number;
+    },
   ) => {
     setIsAnalyzing(true);
     setAnalysisError(null);
@@ -313,7 +322,11 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
 
     try {
       setAnalysisPhase(`Parsing ${file.name}...`);
-      const parsed = await parseCADUpload(file, { unitOverride: options?.unitOverride ?? project.unitOverride });
+      const parsed = await parseCADUpload(file, {
+        unitOverride: options?.unitOverride ?? project.unitOverride,
+        pageIndex: options?.pageIndex,
+        pdfScaleRatio: options?.pdfScaleRatio,
+      });
       const revId = `rev_${Date.now()}`;
       const revNumber = (project.revisions?.length || 0) + 1;
 
@@ -534,8 +547,31 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    await runCADIngestion(file);
     e.target.value = '';
+
+    if (file.name.toLowerCase().endsWith('.pdf')) {
+      setIsAnalyzing(true);
+      setAnalysisPhase('Inspecting PDF sheets...');
+      setAnalysisError(null);
+      try {
+        const info = await inspectPDFPages(file);
+        if (info.pageCount > 1 && info.pages.length > 1) {
+          setPendingPdfFile(file);
+          setPdfPages(info.pages);
+          setIsAnalyzing(false);
+          setAnalysisPhase('');
+          return;
+        }
+      } catch (err) {
+        setAnalysisError(err instanceof Error ? err.message : String(err));
+        setIsAnalyzing(false);
+        setAnalysisPhase('');
+        return;
+      }
+      setIsAnalyzing(false);
+    }
+
+    await runCADIngestion(file);
   };
 
   const handleLoadSampleCAD = async () => {
@@ -1456,6 +1492,83 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Multi-Page PDF Sheet Selector Modal */}
+      {pendingPdfFile && pdfPages.length > 0 && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/75 backdrop-blur-md">
+          <div className="bg-white w-full max-w-4xl rounded-[2rem] overflow-hidden shadow-2xl">
+            <div className="p-6 border-b border-slate-100 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h3 className="text-lg font-black text-slate-900">Select Architectural Sheet</h3>
+                <p className="text-xs text-slate-500">
+                  {pendingPdfFile.name} contains {pdfPages.length} sheet(s). Choose which sheet to parse.
+                </p>
+              </div>
+              <div className="flex items-center gap-3">
+                <select
+                  value={pdfScaleChoice}
+                  onChange={(e) => setPdfScaleChoice(e.target.value)}
+                  className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-800"
+                >
+                  <option value="auto">Scale: Auto-detect (1:100 fallback)</option>
+                  <option value="50">Scale 1:50</option>
+                  <option value="100">Scale 1:100</option>
+                  <option value="200">Scale 1:200</option>
+                </select>
+                <button
+                  onClick={() => {
+                    setPendingPdfFile(null);
+                    setPdfPages([]);
+                  }}
+                  className="text-slate-400 hover:text-slate-800 p-2 bg-slate-50 rounded-xl"
+                >
+                  <X size={20} />
+                </button>
+              </div>
+            </div>
+
+            <div className="p-6 max-h-[65vh] overflow-y-auto grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              {pdfPages.map((pg) => (
+                <button
+                  key={pg.pageIndex}
+                  onClick={async () => {
+                    const file = pendingPdfFile;
+                    const scaleNum = pdfScaleChoice === 'auto' ? undefined : Number(pdfScaleChoice);
+                    setPendingPdfFile(null);
+                    setPdfPages([]);
+                    await runCADIngestion(file, {
+                      pageIndex: pg.pageIndex,
+                      pdfScaleRatio: scaleNum,
+                    });
+                  }}
+                  className="text-left bg-slate-50 hover:bg-indigo-50/60 border border-slate-200 hover:border-indigo-400 rounded-2xl p-3 transition-all group space-y-2.5"
+                >
+                  <div className="h-36 bg-white rounded-xl border border-slate-200 overflow-hidden flex items-center justify-center">
+                    <img
+                      src={pg.thumbnailDataUrl}
+                      alt={pg.label}
+                      className="max-h-full max-w-full object-contain group-hover:scale-105 transition-transform"
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-black text-slate-900">{pg.label}</span>
+                    <span
+                      className={`text-[9px] font-black uppercase px-2 py-0.5 rounded-full ${
+                        pg.isLikelyVector
+                          ? 'bg-emerald-100 text-emerald-700'
+                          : 'bg-amber-100 text-amber-700'
+                      }`}
+                    >
+                      {pg.isLikelyVector ? `Vector (${pg.vectorCount})` : 'Scanned / Raster'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 line-clamp-2 font-medium">{pg.snippet}</p>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Layer Confirmation Modal */}
       {showLayerModal && activeGeometry && (
