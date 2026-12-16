@@ -25,7 +25,17 @@ interface CADViewerProps {
   fallbackImageUrl?: string;
   highlightedIds?: Set<string>;
   onOverrideEntity?: (entityId: string, classification: ElementClassification) => void;
-  onCalibrateRaster?: (metersPerPixel: number, summaryNote: string) => void;
+  onCalibrateRaster?: (
+    metersPerPixel: number,
+    summaryNote: string,
+    imageDims?: { width: number; height: number },
+  ) => void;
+  onAddManualTrace?: (trace: {
+    mode: 'polygon' | 'polyline';
+    points: Point2D[];
+    classification: ElementClassification;
+    imageDims?: { width: number; height: number };
+  }) => void;
 }
 
 const CLASS_COLORS: Record<ElementClassification, string> = {
@@ -60,6 +70,7 @@ export const CADViewer: React.FC<CADViewerProps> = ({
   highlightedIds,
   onOverrideEntity,
   onCalibrateRaster,
+  onAddManualTrace,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -79,6 +90,13 @@ export const CADViewer: React.FC<CADViewerProps> = ({
   const [calibrating, setCalibrating] = useState(false);
   const [calibPts, setCalibPts] = useState<Point2D[]>([]);
   const [calibMeters, setCalibMeters] = useState('4.5');
+
+  // Interactive manual CAD/raster trace tool state
+  const [traceMode, setTraceMode] = useState<'polygon' | 'polyline' | null>(null);
+  const [tracePts, setTracePts] = useState<Point2D[]>([]);
+  const [traceClass, setTraceClass] = useState<ElementClassification>('slab');
+  const [hoverWorldPt, setHoverWorldPt] = useState<Point2D | null>(null);
+  const skipNextFitRef = useRef(false);
 
   const polygonsToRender = useMemo(() => {
     if (classifiedPolygons && classifiedPolygons.length > 0) return classifiedPolygons;
@@ -119,6 +137,10 @@ export const CADViewer: React.FC<CADViewerProps> = ({
   };
 
   useEffect(() => {
+    if (skipNextFitRef.current) {
+      skipNextFitRef.current = false;
+      return;
+    }
     fitToScreen();
     setSelectedPoly(null);
   }, [geometry]);
@@ -126,7 +148,9 @@ export const CADViewer: React.FC<CADViewerProps> = ({
   const getWorldTransform = (width: number, height: number) => {
     const pad = 28;
     const bb = geometry?.stats?.boundingBox;
+    const isRasterImageSpace = geometry?.sourceFormat === 'image' && Boolean(bgImgRef.current);
     const hasGeo =
+      !isRasterImageSpace &&
       bb &&
       (Math.abs(bb.maxX - bb.minX) > 1e-6 || Math.abs(bb.maxY - bb.minY) > 1e-6) &&
       (polygonsToRender.length > 0 || (geometry?.lines.length ?? 0) > 0 || circlesToRender.length > 0);
@@ -334,13 +358,97 @@ export const CADViewer: React.FC<CADViewerProps> = ({
       }
     }
 
+    // Active manual trace preview overlay
+    if (traceMode && tracePts.length > 0) {
+      const screenPts = tracePts.map((pt) => xform.toScreen(pt));
+      const hoverScreen = hoverWorldPt ? xform.toScreen(hoverWorldPt) : null;
+
+      if (traceMode === 'polygon' && screenPts.length >= 3) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(screenPts[0].x, screenPts[0].y);
+        for (let i = 1; i < screenPts.length; i++) {
+          ctx.lineTo(screenPts[i].x, screenPts[i].y);
+        }
+        ctx.closePath();
+        ctx.fillStyle = '#22d3ee';
+        ctx.globalAlpha = 0.2;
+        ctx.fill();
+        ctx.restore();
+      }
+
+      ctx.save();
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = '#22d3ee';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(screenPts[0].x, screenPts[0].y);
+      for (let i = 1; i < screenPts.length; i++) {
+        ctx.lineTo(screenPts[i].x, screenPts[i].y);
+      }
+      ctx.stroke();
+
+      if (hoverScreen) {
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(screenPts[screenPts.length - 1].x, screenPts[screenPts.length - 1].y);
+        ctx.lineTo(hoverScreen.x, hoverScreen.y);
+        if (traceMode === 'polygon' && screenPts.length >= 2) {
+          ctx.lineTo(screenPts[0].x, screenPts[0].y);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+      } else if (traceMode === 'polygon' && screenPts.length >= 3) {
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(screenPts[screenPts.length - 1].x, screenPts[screenPts.length - 1].y);
+        ctx.lineTo(screenPts[0].x, screenPts[0].y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      screenPts.forEach((sp, idx) => {
+        ctx.fillStyle = idx === 0 ? '#facc15' : '#22d3ee';
+        ctx.strokeStyle = '#0f172a';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, idx === 0 ? 5.5 : 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      });
+
+      // Live segment readout pill near cursor or last vertex
+      const anchor = hoverScreen || screenPts[screenPts.length - 1];
+      const worldRef = hoverWorldPt || tracePts[tracePts.length - 1];
+      const segDist = Math.hypot(
+        worldRef.x - tracePts[tracePts.length - 1].x,
+        worldRef.y - tracePts[tracePts.length - 1].y,
+      );
+      const scaleM = geometry?.scaleToMeters || 0;
+      const pillLabel =
+        segDist > 0.5
+          ? scaleM > 0
+            ? `${(segDist * scaleM).toFixed(2)} m`
+            : `${segDist.toFixed(0)} px`
+          : `${tracePts.length} pt${tracePts.length > 1 ? 's' : ''}`;
+      ctx.font = 'bold 11px ui-monospace, SFMono-Regular, monospace';
+      const tw = ctx.measureText(pillLabel).width + 12;
+      const bx = Math.min(w - tw - 8, Math.max(8, anchor.x + 10));
+      const by = Math.max(24, anchor.y - 12);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+      ctx.fillRect(bx, by - 14, tw, 18);
+      ctx.fillStyle = '#67e8f9';
+      ctx.fillText(pillLabel, bx + 6, by - 1);
+      ctx.restore();
+    }
+
     ctx.restore();
   };
 
   useEffect(() => {
     drawCanvas();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [geometry, polygonsToRender, circlesToRender, zoom, pan, hiddenLayers, highlightedIds, selectedPoly, showTexts, calibrating, calibPts]);
+  }, [geometry, polygonsToRender, circlesToRender, zoom, pan, hiddenLayers, highlightedIds, selectedPoly, showTexts, calibrating, calibPts, traceMode, tracePts, traceClass, hoverWorldPt]);
 
   useEffect(() => {
     const onResize = () => drawCanvas();
@@ -376,6 +484,71 @@ export const CADViewer: React.FC<CADViewerProps> = ({
     }
   };
 
+  const finishManualTrace = (ptsOverride?: Point2D[]) => {
+    const pts = ptsOverride ?? tracePts;
+    if (!traceMode || !onAddManualTrace) return;
+    if (traceMode === 'polygon' && pts.length < 3) return;
+    if (traceMode === 'polyline' && pts.length < 2) return;
+
+    const imageDims = bgImgRef.current
+      ? {
+          width: bgImgRef.current.naturalWidth || 1000,
+          height: bgImgRef.current.naturalHeight || 800,
+        }
+      : undefined;
+
+    skipNextFitRef.current = true;
+    onAddManualTrace({
+      mode: traceMode,
+      points: pts,
+      classification: traceClass,
+      imageDims,
+    });
+    setTracePts([]);
+    setHoverWorldPt(null);
+    setTraceMode(null);
+  };
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !traceMode) return;
+
+    const handleMove = (ev: MouseEvent) => {
+      const rect = canvas.getBoundingClientRect();
+      const sx = ev.clientX - rect.left;
+      const sy = ev.clientY - rect.top;
+      const xform = getWorldTransform(rect.width, rect.height);
+      setHoverWorldPt(xform.toWorld(sx, sy));
+    };
+
+    const handleDblClick = (ev: MouseEvent) => {
+      ev.preventDefault();
+      finishManualTrace();
+    };
+
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setTraceMode(null);
+        setTracePts([]);
+        setHoverWorldPt(null);
+      } else if (ev.key === 'Backspace' || (ev.key.toLowerCase() === 'z' && (ev.ctrlKey || ev.metaKey))) {
+        setTracePts((prev) => prev.slice(0, -1));
+      } else if (ev.key === 'Enter') {
+        finishManualTrace();
+      }
+    };
+
+    canvas.addEventListener('mousemove', handleMove);
+    canvas.addEventListener('dblclick', handleDblClick);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      canvas.removeEventListener('mousemove', handleMove);
+      canvas.removeEventListener('dblclick', handleDblClick);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [traceMode, tracePts, traceClass, zoom, pan, geometry]);
+
   const handleMouseUp = (e: React.MouseEvent) => {
     const wasClick = dragStartRef.current && !dragStartRef.current.moved;
     setIsDragging(false);
@@ -388,6 +561,19 @@ export const CADViewer: React.FC<CADViewerProps> = ({
 
     if (calibrating) {
       setCalibPts((prev) => (prev.length >= 2 ? [{ x: sx, y: sy }] : [...prev, { x: sx, y: sy }]));
+      return;
+    }
+
+    if (traceMode) {
+      const xform = getWorldTransform(rect.width, rect.height);
+      const worldPt = xform.toWorld(sx, sy);
+      setTracePts((prev) => {
+        if (prev.length > 0) {
+          const prevScreen = xform.toScreen(prev[prev.length - 1]);
+          if (Math.hypot(prevScreen.x - sx, prevScreen.y - sy) < 4) return prev;
+        }
+        return [...prev, worldPt];
+      });
       return;
     }
 
@@ -416,9 +602,16 @@ export const CADViewer: React.FC<CADViewerProps> = ({
     if (pixelDist <= 1) return;
 
     const metersPerPixel = realM / pixelDist;
+    const imageDims = bgImgRef.current
+      ? {
+          width: bgImgRef.current.naturalWidth || 1000,
+          height: bgImgRef.current.naturalHeight || 800,
+        }
+      : undefined;
     onCalibrateRaster(
       metersPerPixel,
       `Calibrated 2-point reference: ${realM}m across ${pixelDist.toFixed(0)}px (1px = ${(metersPerPixel * 1000).toFixed(2)}mm).`,
+      imageDims,
     );
     setCalibrating(false);
     setCalibPts([]);
@@ -506,9 +699,52 @@ export const CADViewer: React.FC<CADViewerProps> = ({
             Tags
           </button>
         )}
-        {onCalibrateRaster && bgUrl && !geometry?.polygons.length && (
+        {onAddManualTrace && (geometry || bgUrl) && (
+          <>
+            <button
+              onClick={() => {
+                setCalibrating(false);
+                setCalibPts([]);
+                setSelectedPoly(null);
+                setTraceClass('slab');
+                setTracePts([]);
+                setHoverWorldPt(null);
+                setTraceMode((m) => (m === 'polygon' ? null : 'polygon'));
+              }}
+              title="Trace enclosed slab, footing, column or opening polygon"
+              className={`px-2 py-1 text-[10px] font-bold rounded-lg flex items-center gap-1 ${
+                traceMode === 'polygon' ? 'bg-cyan-500 text-slate-950' : 'text-cyan-300 hover:bg-slate-800'
+              }`}
+            >
+              <Crosshair size={13} />
+              Trace Area
+            </button>
+            <button
+              onClick={() => {
+                setCalibrating(false);
+                setCalibPts([]);
+                setSelectedPoly(null);
+                setTraceClass('wall');
+                setTracePts([]);
+                setHoverWorldPt(null);
+                setTraceMode((m) => (m === 'polyline' ? null : 'polyline'));
+              }}
+              title="Trace linear wall or beam centerline"
+              className={`px-2 py-1 text-[10px] font-bold rounded-lg flex items-center gap-1 ${
+                traceMode === 'polyline' ? 'bg-cyan-500 text-slate-950' : 'text-cyan-300 hover:bg-slate-800'
+              }`}
+            >
+              <Ruler size={13} />
+              Trace Wall
+            </button>
+          </>
+        )}
+        {onCalibrateRaster && bgUrl && (!geometry?.polygons.length || geometry?.sourceFormat === 'image') && (
           <button
             onClick={() => {
+              setTraceMode(null);
+              setTracePts([]);
+              setHoverWorldPt(null);
               setCalibrating((c) => !c);
               setCalibPts([]);
             }}
@@ -632,6 +868,88 @@ export const CADViewer: React.FC<CADViewerProps> = ({
               </button>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Interactive Manual Trace / Measure Banner */}
+      {traceMode && (
+        <div className="absolute bottom-3 left-3 right-3 bg-slate-900/95 backdrop-blur border border-cyan-400/50 rounded-2xl p-3 text-white flex flex-wrap items-center justify-between gap-2 z-20 shadow-2xl">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <Crosshair size={15} className="text-cyan-400 shrink-0" />
+            <span className="font-bold text-cyan-200">
+              {traceMode === 'polygon' ? 'Area Trace' : 'Wall/Beam Trace'} ({tracePts.length} pts)
+            </span>
+            {(() => {
+              const scale = geometry?.scaleToMeters || 0;
+              if (traceMode === 'polygon' && tracePts.length >= 3) {
+                let shoelace = 0;
+                for (let i = 0; i < tracePts.length; i++) {
+                  const j = (i + 1) % tracePts.length;
+                  shoelace += tracePts[i].x * tracePts[j].y - tracePts[j].x * tracePts[i].y;
+                }
+                const rawArea = Math.abs(shoelace) / 2;
+                return (
+                  <span className="font-mono text-emerald-300 bg-slate-800 px-2 py-0.5 rounded-md">
+                    {scale > 0 ? `${(rawArea * scale * scale).toFixed(2)} m²` : `${rawArea.toFixed(0)} px²`}
+                  </span>
+                );
+              }
+              if (tracePts.length >= 2) {
+                let len = 0;
+                for (let i = 0; i < tracePts.length - 1; i++) {
+                  len += Math.hypot(tracePts[i + 1].x - tracePts[i].x, tracePts[i + 1].y - tracePts[i].y);
+                }
+                return (
+                  <span className="font-mono text-emerald-300 bg-slate-800 px-2 py-0.5 rounded-md">
+                    {scale > 0 ? `${(len * scale).toFixed(2)} m` : `${len.toFixed(0)} px`}
+                  </span>
+                );
+              }
+              return <span className="text-slate-400">Click corners on drawing; dbl-click or Finish.</span>;
+            })()}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <select
+              value={traceClass}
+              onChange={(e) => setTraceClass(e.target.value as ElementClassification)}
+              className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-[11px] font-bold text-white capitalize"
+            >
+              {(traceMode === 'polygon'
+                ? (['slab', 'footing', 'column', 'beam', 'wall', 'opening'] as ElementClassification[])
+                : (['wall', 'beam'] as ElementClassification[])
+              ).map((cls) => (
+                <option key={cls} value={cls}>
+                  {cls}
+                </option>
+              ))}
+            </select>
+            <button
+              onClick={() => setTracePts((prev) => prev.slice(0, -1))}
+              disabled={tracePts.length === 0}
+              className="px-2 py-1 rounded-lg bg-slate-800 text-slate-300 text-[11px] font-bold disabled:opacity-40 hover:bg-slate-700"
+            >
+              Undo
+            </button>
+            <button
+              onClick={() => finishManualTrace()}
+              disabled={traceMode === 'polygon' ? tracePts.length < 3 : tracePts.length < 2}
+              className="px-2.5 py-1 rounded-lg bg-cyan-500 text-slate-950 font-black text-[11px] disabled:opacity-40 hover:bg-cyan-400"
+            >
+              Finish
+            </button>
+            <button
+              onClick={() => {
+                setTraceMode(null);
+                setTracePts([]);
+                setHoverWorldPt(null);
+              }}
+              className="p-1 text-slate-400 hover:text-white"
+              title="Cancel trace"
+            >
+              <X size={14} />
+            </button>
+          </div>
         </div>
       )}
     </div>

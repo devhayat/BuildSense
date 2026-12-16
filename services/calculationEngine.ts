@@ -2096,3 +2096,198 @@ export function diffRevisions(fromRev: ProjectRevision, toRev: ProjectRevision):
     },
   };
 }
+
+// ============================================================
+// MANUAL TRACE / MEASURE GEOMETRY APPEND
+// ============================================================
+
+export interface ManualTraceParams {
+  mode: 'polygon' | 'polyline';
+  points: Point2D[];
+  classification: ElementClassification;
+  metersPerPixel?: number;
+  imageWidth?: number;
+  imageHeight?: number;
+}
+
+const MANUAL_LAYER_BY_CLASS: Record<ElementClassification, string> = {
+  column: 'MANUAL-COLUMN',
+  footing: 'MANUAL-FOOTING',
+  beam: 'MANUAL-BEAM',
+  slab: 'MANUAL-SLAB',
+  wall: 'A-WALL-MANUAL',
+  opening: 'A-OPEN-MANUAL',
+  ignore: 'MANUAL-IGNORE',
+  unknown: 'MANUAL-SLAB',
+};
+
+/**
+ * Append a user-traced closed polygon (slab/footing/column/wall/opening) or open
+ * polyline (wall/beam) into ExtractedGeometry so the deterministic BOQ/BBS/audit
+ * engine recalculates quantities immediately without calling an LLM.
+ */
+export function addManualTraceToGeometry(
+  geometry: ExtractedGeometry | undefined,
+  params: ManualTraceParams,
+): ExtractedGeometry {
+  const cleanPts = params.points.map((p) => ({ x: p.x, y: p.y }));
+  const scaleToMeters =
+    geometry && !(geometry.sourceFormat === 'image' && params.metersPerPixel && params.metersPerPixel > 0)
+      ? geometry.scaleToMeters || 1
+      : params.metersPerPixel && params.metersPerPixel > 0
+        ? params.metersPerPixel
+        : geometry?.scaleToMeters || 1;
+
+  const isImageBased =
+    geometry?.sourceFormat === 'image' ||
+    (!geometry && Boolean(params.imageWidth && params.imageHeight));
+
+  const base: ExtractedGeometry = geometry
+    ? {
+        ...geometry,
+        polygons: [...geometry.polygons],
+        lines: [...geometry.lines],
+        circles: [...geometry.circles],
+        dimensions: [...geometry.dimensions],
+        texts: [...geometry.texts],
+        layers: [...geometry.layers],
+        layerStats: geometry.layerStats ? geometry.layerStats.map((s) => ({ ...s, sampleTags: [...s.sampleTags] })) : [],
+        scaleToMeters,
+        detectedUnit: isImageBased ? 'm' : geometry.detectedUnit,
+        unitSource: isImageBased && params.metersPerPixel ? 'user-override' : geometry.unitSource,
+        unitConfidence: isImageBased && params.metersPerPixel ? 100 : geometry.unitConfidence,
+        sourceFormat: geometry.sourceFormat || (isImageBased ? 'image' : 'dxf'),
+        stats: {
+          ...geometry.stats,
+          boundingBox: { ...geometry.stats.boundingBox },
+        },
+      }
+    : {
+        polygons: [],
+        lines: [],
+        circles: [],
+        dimensions: [],
+        texts: [],
+        layers: [],
+        layerStats: [],
+        detectedUnit: 'm',
+        unitSource: params.metersPerPixel ? 'user-override' : 'heuristic',
+        unitConfidence: params.metersPerPixel ? 100 : 75,
+        scaleToMeters,
+        sourceFormat: isImageBased ? 'image' : 'dxf',
+        stats: {
+          totalEntities: 0,
+          blocksExpanded: 0,
+          totalPolygons: 0,
+          totalLines: 0,
+          totalCircles: 0,
+          totalTexts: 0,
+          boundingBox:
+            params.imageWidth && params.imageHeight
+              ? { minX: 0, minY: 0, maxX: params.imageWidth, maxY: params.imageHeight }
+              : { minX: 0, minY: 0, maxX: 0, maxY: 0 },
+        },
+      };
+
+  const layer =
+    params.mode === 'polyline'
+      ? params.classification === 'beam'
+        ? 'MANUAL-BEAM'
+        : 'A-WALL-MANUAL'
+      : MANUAL_LAYER_BY_CLASS[params.classification] || 'MANUAL-SLAB';
+
+  const ensureLayerStat = (targetLayer: string) => {
+    if (!base.layers.includes(targetLayer)) {
+      base.layers.push(targetLayer);
+    }
+    if (!base.layerStats) base.layerStats = [];
+    let stat = base.layerStats.find((s) => s.layer === targetLayer);
+    if (!stat) {
+      stat = {
+        layer: targetLayer,
+        polygonCount: 0,
+        lineCount: 0,
+        circleCount: 0,
+        textCount: 0,
+        sampleTags: ['Manual Trace'],
+      };
+      base.layerStats.push(stat);
+    }
+    return stat;
+  };
+
+  let addedEntities = 0;
+  const uid = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+
+  if (params.mode === 'polygon' && cleanPts.length >= 3) {
+    const area = calculatePolygonArea(cleanPts);
+    if (area > 1e-6) {
+      const poly: ExtractedPolygon = {
+        id: `manual_poly_${base.polygons.length + 1}_${uid}`,
+        layer,
+        points: cleanPts,
+        isClosed: true,
+        area,
+        perimeter: calculatePolygonPerimeter(cleanPts),
+        centroid: calculateCentroid(cleanPts),
+      };
+      base.polygons.push(poly);
+      base.stats.totalPolygons += 1;
+      base.stats.totalEntities += 1;
+      const stat = ensureLayerStat(layer);
+      stat.polygonCount += 1;
+      addedEntities += 1;
+    }
+  } else if (params.mode === 'polyline' && cleanPts.length >= 2) {
+    const stat = ensureLayerStat(layer);
+    for (let i = 0; i < cleanPts.length - 1; i++) {
+      const start = cleanPts[i];
+      const end = cleanPts[i + 1];
+      const length = distanceBetween(start, end);
+      if (length > 1e-6) {
+        const line: ExtractedLine = {
+          id: `manual_line_${base.lines.length + 1}_${uid}`,
+          layer,
+          start,
+          end,
+          length,
+        };
+        base.lines.push(line);
+        base.stats.totalLines += 1;
+        base.stats.totalEntities += 1;
+        stat.lineCount += 1;
+        addedEntities += 1;
+      }
+    }
+  }
+
+  if (addedEntities > 0) {
+    const hadPriorBounds =
+      geometry !== undefined &&
+      (geometry.polygons.length > 0 ||
+        geometry.lines.length > 0 ||
+        geometry.circles.length > 0 ||
+        (base.sourceFormat === 'image' && base.stats.boundingBox.maxX > 0));
+
+    const bb = hadPriorBounds
+      ? { ...base.stats.boundingBox }
+      : isImageBased && params.imageWidth && params.imageHeight
+        ? { minX: 0, minY: 0, maxX: params.imageWidth, maxY: params.imageHeight }
+        : {
+            minX: cleanPts[0].x,
+            minY: cleanPts[0].y,
+            maxX: cleanPts[0].x,
+            maxY: cleanPts[0].y,
+          };
+
+    for (const pt of cleanPts) {
+      if (pt.x < bb.minX) bb.minX = pt.x;
+      if (pt.y < bb.minY) bb.minY = pt.y;
+      if (pt.x > bb.maxX) bb.maxX = pt.x;
+      if (pt.y > bb.maxY) bb.maxY = pt.y;
+    }
+    base.stats.boundingBox = bb;
+  }
+
+  return base;
+}

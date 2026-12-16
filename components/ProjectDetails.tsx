@@ -56,6 +56,7 @@ import { buildSampleResidentialDXF } from '../services/sampleDxf';
 import {
   calculateMaterialProcurement,
   classifyLayerByRules,
+  addManualTraceToGeometry,
   diffRevisions,
   generateFullTakeoff,
   mergeSchedules,
@@ -216,6 +217,7 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
   // Revision diff state
   const [diffFromId, setDiffFromId] = useState<string>('');
   const [diffToId, setDiffToId] = useState<string>('');
+  const [rasterScaleMetersPerPx, setRasterScaleMetersPerPx] = useState<number>(0.02);
 
   useEffect(() => {
     const revs = project.revisions || [];
@@ -679,8 +681,36 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
     setHighlightedIds(ids);
   };
 
-  const handleCalibrateRaster = async (metersPerPixel: number, summaryNote: string) => {
+  const handleCalibrateRaster = async (
+    metersPerPixel: number,
+    summaryNote: string,
+    imageDims?: { width: number; height: number },
+  ) => {
+    setRasterScaleMetersPerPx(metersPerPixel);
     setAnalysisNotice(summaryNote);
+
+    const hasTracedShapes =
+      Boolean(activeGeometry) &&
+      (activeGeometry!.polygons.length > 0 || activeGeometry!.lines.length > 0);
+
+    if (activeGeometry && hasTracedShapes && activeGeometry.sourceFormat === 'image') {
+      const calibratedGeo: ExtractedGeometry = {
+        ...activeGeometry,
+        detectedUnit: 'm',
+        unitSource: 'user-override',
+        unitConfidence: 100,
+        scaleToMeters: metersPerPixel,
+        stats: imageDims
+          ? {
+              ...activeGeometry.stats,
+              boundingBox: { minX: 0, minY: 0, maxX: imageDims.width, maxY: imageDims.height },
+            }
+          : activeGeometry.stats,
+      };
+      recalculateFromGeometry(calibratedGeo, { unitOverride: 'm' });
+      return;
+    }
+
     if (project.drawingUrl?.startsWith('data:image')) {
       const [headerPart, base64Body] = project.drawingUrl.split(',');
       const mimeMatch = headerPart?.match(/data:([^;]+);/);
@@ -708,12 +738,63 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
           status: 'Analyzed',
           isDemoData: false,
         });
-      } catch (err) {
-        setAnalysisError(err instanceof Error ? err.message : 'Raster calibration AI re-run failed.');
+      } catch {
+        setAnalysisNotice(
+          `${summaryNote} AI Vision unavailable — use Trace Area / Trace Wall on the canvas to measure quantities deterministically.`,
+        );
       } finally {
         setIsAnalyzing(false);
       }
     }
+  };
+
+  const handleAddManualTrace = (trace: {
+    mode: 'polygon' | 'polyline';
+    points: { x: number; y: number }[];
+    classification: ElementClassification;
+    imageDims?: { width: number; height: number };
+  }) => {
+    const metersPerPixel =
+      activeGeometry?.sourceFormat === 'image'
+        ? activeGeometry.scaleToMeters
+        : rasterScaleMetersPerPx;
+
+    const updatedGeo = addManualTraceToGeometry(activeGeometry, {
+      mode: trace.mode,
+      points: trace.points,
+      classification: trace.classification,
+      metersPerPixel,
+      imageWidth: trace.imageDims?.width,
+      imageHeight: trace.imageDims?.height,
+    });
+
+    if (!activeRevision) {
+      const revId = `rev_manual_${Date.now()}`;
+      const seedRevision: ProjectRevision = {
+        id: revId,
+        versionLabel: `Rev ${(project.revisions?.length || 0) + 1}`,
+        filename: `${project.name} (Manual Trace)`,
+        fileType: updatedGeo.sourceFormat === 'image' ? 'image' : 'dxf',
+        createdAt: new Date(),
+        analysisMode: 'dxf-deterministic',
+        geometry: updatedGeo,
+        boq: [],
+        steelDetails: [],
+        errors: [],
+        totalCost: 0,
+      };
+      recalculateFromGeometry(updatedGeo, {
+        revisions: [...(project.revisions || []), seedRevision],
+        activeRevisionId: revId,
+        analysisMode: 'dxf-deterministic',
+      });
+    } else {
+      recalculateFromGeometry(updatedGeo, { analysisMode: 'dxf-deterministic' });
+    }
+
+    setAnalysisNotice(
+      `Added traced ${trace.classification} ${trace.mode} — BOQ, steel BBS & procurement updated deterministically.`,
+    );
   };
 
   const handleApplyWhatIfPatch = (patch: WhatIfPatch) => {
@@ -989,6 +1070,7 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
               highlightedIds={highlightedIds}
               onOverrideEntity={handleEntityOverride}
               onCalibrateRaster={handleCalibrateRaster}
+              onAddManualTrace={handleAddManualTrace}
             />
           </div>
 

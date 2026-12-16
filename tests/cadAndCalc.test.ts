@@ -5,6 +5,7 @@ import {
   applyWhatIfPatch,
   calculateMaterialProcurement,
   classifyPolygon,
+  addManualTraceToGeometry,
   diffRevisions,
   extractWallsFromLines,
   generateFullTakeoff,
@@ -332,5 +333,56 @@ describe('DXF Parser & Deterministic Calculation Engine', () => {
     });
     expect(takeoff.errors.some((e) => e.id.includes('overlap'))).toBe(true);
     expect(takeoff.errors.some((e) => e.id.includes('col_dim'))).toBe(true);
+  });
+
+  it('builds calibrated raster geometry and deterministic BOQ from manual canvas trace', () => {
+    // 1 px = 0.02 m -> 250px x 200px slab is 5.0m x 4.0m (20 m2)
+    const afterSlab = addManualTraceToGeometry(undefined, {
+      mode: 'polygon',
+      classification: 'slab',
+      metersPerPixel: 0.02,
+      imageWidth: 1000,
+      imageHeight: 800,
+      points: [
+        { x: 100, y: 100 },
+        { x: 350, y: 100 },
+        { x: 350, y: 300 },
+        { x: 100, y: 300 },
+      ],
+    });
+
+    // 200px wall polyline at 0.02 m/px = 4.0m wall segment
+    const afterWall = addManualTraceToGeometry(afterSlab, {
+      mode: 'polyline',
+      classification: 'wall',
+      metersPerPixel: 0.02,
+      imageWidth: 1000,
+      imageHeight: 800,
+      points: [
+        { x: 100, y: 100 },
+        { x: 300, y: 100 },
+      ],
+    });
+
+    expect(afterWall.sourceFormat).toBe('image');
+    expect(afterWall.scaleToMeters).toBeCloseTo(0.02, 5);
+    expect(afterWall.polygons.length).toBe(1);
+    expect(afterWall.lines.length).toBe(1);
+
+    const takeoff = generateFullTakeoff(afterWall, {
+      buildingType: 'Residential',
+      floors: 1,
+      floorHeight: 3.0,
+      slabThickness: 0.125,
+      wallThickness: 0.23,
+      rateCard: DEFAULT_RATE_CARDS[0],
+    });
+
+    const flooring = takeoff.boq.find((b) => b.category === 'Flooring');
+    const brickwork = takeoff.boq.find((b) => b.category === 'Brickwork');
+    expect(flooring).toBeDefined();
+    expect(flooring!.quantity).toBeGreaterThan(19);
+    expect(brickwork).toBeDefined();
+    expect(brickwork!.quantity).toBeGreaterThan(2.5); // 4m * 3m * 0.23m
   });
 });
