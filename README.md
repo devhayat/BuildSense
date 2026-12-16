@@ -5,7 +5,8 @@ A neuro-symbolic construction intelligence platform combining **deterministic CA
 ## Architecture
 
 1. **Deterministic CAD & Takeoff Engine (`services/dxfParser.ts`, `services/calculationEngine.ts`, `backend/cad_processor.py`)**:
-   - Reads real `.DXF` files (including `$INSUNITS`, `INSERT`/`BLOCK` expansion, parallel double-line walls, L-shaped walls, circular columns, and text callouts), vector `.PDF` files (`PyMuPDF`), and `.DWG` files (when ODA File Converter or LibreDWG is installed).
+   - Reads real `.DXF` files (including `$INSUNITS`, `INSERT`/`BLOCK` expansion, `HATCH` boundary loops, parallel double-line walls, L-shaped walls, circular columns, and text callouts), multi-page vector `.PDF` files (`PyMuPDF` sheet inspector & selector modal), and `.DWG` files (when ODA File Converter or LibreDWG is installed).
+   - Provides interactive canvas polygon/wall trace tools (for both vector drawings and calibrated raster blueprints) plus visual `Rev 1` vs `Rev 2` CAD overlay diff (`+Added`, `~Modified`, `-Removed`).
    - Computes exact BOQ quantities (`Excavation`, `PCC`, `Concrete`, `Formwork`, `Steel BBS`, `Brickwork` with opening deductions, `Plaster`, `Flooring`) with step-by-step derivation chains and audit checks.
 2. **Backend AI & CAD Proxy (`backend/main.py`, `backend/ai_service.py`)**:
    - Keeps `GEMINI_API_KEY` strictly on the server (never bundled into client JS).
