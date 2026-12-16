@@ -36,6 +36,11 @@ interface CADViewerProps {
     classification: ElementClassification;
     imageDims?: { width: number; height: number };
   }) => void;
+  diffOverlay?: {
+    addedIds: Set<string>;
+    modifiedIds: Set<string>;
+    removedPolygons: ExtractedPolygon[];
+  };
 }
 
 const CLASS_COLORS: Record<ElementClassification, string> = {
@@ -71,6 +76,7 @@ export const CADViewer: React.FC<CADViewerProps> = ({
   onOverrideEntity,
   onCalibrateRaster,
   onAddManualTrace,
+  diffOverlay,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -147,7 +153,18 @@ export const CADViewer: React.FC<CADViewerProps> = ({
 
   const getWorldTransform = (width: number, height: number) => {
     const pad = 28;
-    const bb = geometry?.stats?.boundingBox;
+    const rawBb = geometry?.stats?.boundingBox;
+    let bb = rawBb ? { ...rawBb } : undefined;
+    if (bb && diffOverlay?.removedPolygons.length) {
+      for (const rp of diffOverlay.removedPolygons) {
+        for (const pt of rp.points) {
+          if (pt.x < bb.minX) bb.minX = pt.x;
+          if (pt.y < bb.minY) bb.minY = pt.y;
+          if (pt.x > bb.maxX) bb.maxX = pt.x;
+          if (pt.y > bb.maxY) bb.maxY = pt.y;
+        }
+      }
+    }
     const isRasterImageSpace = geometry?.sourceFormat === 'image' && Boolean(bgImgRef.current);
     const hasGeo =
       !isRasterImageSpace &&
@@ -287,7 +304,15 @@ export const CADViewer: React.FC<CADViewerProps> = ({
 
       const isHi = highlightedIds?.has(poly.id);
       const isSelected = selectedPoly?.id === poly.id;
-      const baseColor = CLASS_COLORS[poly.classification] || CLASS_COLORS.unknown;
+      const isDiffAdded = diffOverlay?.addedIds.has(poly.id);
+      const isDiffMod = diffOverlay?.modifiedIds.has(poly.id);
+      const baseColor = isDiffAdded
+        ? '#22c55e'
+        : isDiffMod
+          ? '#f59e0b'
+          : diffOverlay
+            ? '#64748b'
+            : CLASS_COLORS[poly.classification] || CLASS_COLORS.unknown;
 
       ctx.beginPath();
       const first = xform.toScreen(poly.points[0]);
@@ -298,17 +323,65 @@ export const CADViewer: React.FC<CADViewerProps> = ({
       }
       ctx.closePath();
 
-      ctx.globalAlpha = isHi || isSelected ? 0.45 : hasHighlights ? 0.08 : poly.classification === 'ignore' ? 0.06 : 0.22;
+      ctx.globalAlpha =
+        isHi || isSelected
+          ? 0.45
+          : isDiffAdded || isDiffMod
+            ? 0.36
+            : diffOverlay
+              ? 0.06
+              : hasHighlights
+                ? 0.08
+                : poly.classification === 'ignore'
+                  ? 0.06
+                  : 0.22;
       ctx.fillStyle = isHi ? '#22d3ee' : baseColor;
       ctx.fill();
 
-      ctx.globalAlpha = isHi || isSelected ? 1 : hasHighlights ? 0.18 : poly.classification === 'ignore' ? 0.25 : 0.9;
+      ctx.globalAlpha =
+        isHi || isSelected
+          ? 1
+          : isDiffAdded || isDiffMod
+            ? 0.98
+            : diffOverlay
+              ? 0.32
+              : hasHighlights
+                ? 0.18
+                : poly.classification === 'ignore'
+                  ? 0.25
+                  : 0.9;
       ctx.strokeStyle = isSelected ? '#ffffff' : isHi ? '#22d3ee' : baseColor;
-      ctx.lineWidth = isSelected ? 2.5 : isHi ? 2.4 : 1.3;
-      if (poly.classification === 'ignore') ctx.setLineDash([4, 4]);
+      ctx.lineWidth = isSelected ? 2.5 : isHi || isDiffAdded || isDiffMod ? 2.4 : 1.3;
+      if (poly.classification === 'ignore' && !isDiffAdded && !isDiffMod) ctx.setLineDash([4, 4]);
       else ctx.setLineDash([]);
       ctx.stroke();
       ctx.setLineDash([]);
+    }
+
+    // Draw removed polygons from baseline revision (dashed red ghost outline)
+    if (diffOverlay?.removedPolygons.length) {
+      for (const remPoly of diffOverlay.removedPolygons) {
+        if (remPoly.points.length < 3) continue;
+        ctx.beginPath();
+        const first = xform.toScreen(remPoly.points[0]);
+        ctx.moveTo(first.x, first.y);
+        for (let i = 1; i < remPoly.points.length; i++) {
+          const pt = xform.toScreen(remPoly.points[i]);
+          ctx.lineTo(pt.x, pt.y);
+        }
+        ctx.closePath();
+
+        ctx.globalAlpha = 0.24;
+        ctx.fillStyle = '#ef4444';
+        ctx.fill();
+
+        ctx.globalAlpha = 0.95;
+        ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = 2.4;
+        ctx.setLineDash([6, 4]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
     }
 
     // Draw circles
@@ -448,7 +521,7 @@ export const CADViewer: React.FC<CADViewerProps> = ({
   useEffect(() => {
     drawCanvas();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [geometry, polygonsToRender, circlesToRender, zoom, pan, hiddenLayers, highlightedIds, selectedPoly, showTexts, calibrating, calibPts, traceMode, tracePts, traceClass, hoverWorldPt]);
+  }, [geometry, polygonsToRender, circlesToRender, zoom, pan, hiddenLayers, highlightedIds, selectedPoly, showTexts, calibrating, calibPts, traceMode, tracePts, traceClass, hoverWorldPt, diffOverlay]);
 
   useEffect(() => {
     const onResize = () => drawCanvas();
@@ -788,12 +861,33 @@ export const CADViewer: React.FC<CADViewerProps> = ({
       {/* Legend Bar (bottom-right) */}
       {geometry && (
         <div className="absolute bottom-3 right-3 hidden sm:flex flex-wrap gap-1.5 bg-slate-900/85 backdrop-blur px-2.5 py-1.5 rounded-xl border border-slate-800 text-[9px] font-bold text-slate-300">
-          {(['column', 'footing', 'beam', 'slab', 'wall', 'opening'] as ElementClassification[]).map((cls) => (
-            <span key={cls} className="inline-flex items-center gap-1 capitalize">
-              <span className="w-2 h-2 rounded-full" style={{ backgroundColor: CLASS_COLORS[cls] }} />
-              {cls}
-            </span>
-          ))}
+          {diffOverlay ? (
+            <>
+              <span className="inline-flex items-center gap-1 text-emerald-400">
+                <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                +Added
+              </span>
+              <span className="inline-flex items-center gap-1 text-amber-300">
+                <span className="w-2 h-2 rounded-full bg-amber-500" />
+                ~Modified
+              </span>
+              <span className="inline-flex items-center gap-1 text-red-400">
+                <span className="w-2 h-2 rounded-full border border-dashed border-red-400 bg-red-500/40" />
+                -Removed
+              </span>
+              <span className="inline-flex items-center gap-1 text-slate-400">
+                <span className="w-2 h-2 rounded-full bg-slate-500" />
+                Unchanged
+              </span>
+            </>
+          ) : (
+            (['column', 'footing', 'beam', 'slab', 'wall', 'opening'] as ElementClassification[]).map((cls) => (
+              <span key={cls} className="inline-flex items-center gap-1 capitalize">
+                <span className="w-2 h-2 rounded-full" style={{ backgroundColor: CLASS_COLORS[cls] }} />
+                {cls}
+              </span>
+            ))
+          )}
         </div>
       )}
 

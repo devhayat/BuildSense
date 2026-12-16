@@ -385,4 +385,145 @@ describe('DXF Parser & Deterministic Calculation Engine', () => {
     expect(brickwork).toBeDefined();
     expect(brickwork!.quantity).toBeGreaterThan(2.5); // 4m * 3m * 0.23m
   });
+
+  it('classifies added, modified, unchanged, and removed polygons in visual revision diff', () => {
+    const rev1Geo: ExtractedGeometry = {
+      polygons: [
+        {
+          id: 'c_keep',
+          layer: 'S-COL',
+          points: [
+            { x: 0, y: 0 },
+            { x: 0.3, y: 0 },
+            { x: 0.3, y: 0.3 },
+            { x: 0, y: 0.3 },
+          ],
+          isClosed: true,
+          area: 0.09,
+          perimeter: 1.2,
+          centroid: { x: 0.15, y: 0.15 },
+        },
+        {
+          id: 'c_del',
+          layer: 'S-COL',
+          points: [
+            { x: 8, y: 8 },
+            { x: 8.3, y: 8 },
+            { x: 8.3, y: 8.3 },
+            { x: 8, y: 8.3 },
+          ],
+          isClosed: true,
+          area: 0.09,
+          perimeter: 1.2,
+          centroid: { x: 8.15, y: 8.15 },
+        },
+        {
+          id: 's_resize',
+          layer: 'S-SLAB',
+          points: [
+            { x: 0, y: 0 },
+            { x: 4, y: 0 },
+            { x: 4, y: 4 },
+            { x: 0, y: 4 },
+          ],
+          isClosed: true,
+          area: 16,
+          perimeter: 16,
+          centroid: { x: 2, y: 2 },
+        },
+      ],
+      lines: [],
+      circles: [],
+      dimensions: [],
+      texts: [],
+      layers: ['S-COL', 'S-SLAB'],
+      detectedUnit: 'm',
+      unitSource: 'dxf-header',
+      unitConfidence: 95,
+      scaleToMeters: 1,
+      stats: {
+        totalEntities: 3,
+        blocksExpanded: 0,
+        totalPolygons: 3,
+        totalLines: 0,
+        totalCircles: 0,
+        totalTexts: 0,
+        boundingBox: { minX: 0, minY: 0, maxX: 8.3, maxY: 8.3 },
+      },
+    };
+
+    const rev2Geo: ExtractedGeometry = {
+      ...rev1Geo,
+      polygons: [
+        rev1Geo.polygons[0], // unchanged c_keep
+        {
+          id: 's_resize_v2',
+          layer: 'S-SLAB',
+          points: [
+            { x: 0, y: 0 },
+            { x: 6, y: 0 },
+            { x: 6, y: 4 },
+            { x: 0, y: 4 },
+          ],
+          isClosed: true,
+          area: 24,
+          perimeter: 20,
+          centroid: { x: 3, y: 2 },
+        },
+        {
+          id: 'c_new',
+          layer: 'S-COL',
+          points: [
+            { x: 5, y: 5 },
+            { x: 5.4, y: 5 },
+            { x: 5.4, y: 5.4 },
+            { x: 5, y: 5.4 },
+          ],
+          isClosed: true,
+          area: 0.16,
+          perimeter: 1.6,
+          centroid: { x: 5.2, y: 5.2 },
+        },
+      ],
+    };
+
+    const baseCfg = {
+      buildingType: 'Residential',
+      floors: 1,
+      floorHeight: 3.0,
+      rateCard: DEFAULT_RATE_CARDS[0],
+    };
+    const t1 = generateFullTakeoff(rev1Geo, baseCfg);
+    const t2 = generateFullTakeoff(rev2Geo, baseCfg);
+
+    const rev1: ProjectRevision = {
+      id: 'v1',
+      versionLabel: 'Rev 1',
+      filename: 'v1.dxf',
+      fileType: 'dxf',
+      createdAt: new Date(),
+      analysisMode: 'dxf-deterministic',
+      geometry: rev1Geo,
+      boq: t1.boq,
+      steelDetails: t1.steelDetails,
+      errors: t1.errors,
+      totalCost: t1.totalCost,
+    };
+    const rev2: ProjectRevision = {
+      ...rev1,
+      id: 'v2',
+      versionLabel: 'Rev 2',
+      filename: 'v2.dxf',
+      geometry: rev2Geo,
+      boq: t2.boq,
+      totalCost: t2.totalCost,
+    };
+
+    const diff = diffRevisions(rev1, rev2);
+    expect(diff.visualDiff).toBeDefined();
+    expect(diff.visualDiff!.unchangedPolygonIds).toEqual(['c_keep']);
+    expect(diff.visualDiff!.modifiedPolygonIds).toEqual(['s_resize_v2']);
+    expect(diff.visualDiff!.addedPolygonIds).toEqual(['c_new']);
+    expect(diff.visualDiff!.removedPolygons.map((p) => p.id)).toEqual(['c_del']);
+  });
 });

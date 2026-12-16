@@ -2055,6 +2055,32 @@ export function applyWhatIfPatch(
   };
 }
 
+function polygonBoxInMeters(poly: ExtractedPolygon, scale: number) {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const pt of poly.points) {
+    const x = pt.x * scale;
+    const y = pt.y * scale;
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  }
+  return { minX, minY, maxX, maxY, area: Math.max((maxX - minX) * (maxY - minY), 1e-6) };
+}
+
+function boxOverlapRatioM(
+  a: ReturnType<typeof polygonBoxInMeters>,
+  b: ReturnType<typeof polygonBoxInMeters>,
+): number {
+  const ix = Math.max(0, Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX));
+  const iy = Math.max(0, Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY));
+  if (ix <= 0 || iy <= 0) return 0;
+  return (ix * iy) / Math.min(a.area, b.area);
+}
+
 export function diffRevisions(fromRev: ProjectRevision, toRev: ProjectRevision): RevisionDiffSummary {
   const fromMap = new Map(fromRev.boq.map((i) => [i.category, i]));
   const toMap = new Map(toRev.boq.map((i) => [i.category, i]));
@@ -2082,6 +2108,77 @@ export function diffRevisions(fromRev: ProjectRevision, toRev: ProjectRevision):
   const fromLayers = new Set(fromRev.geometry?.layers || []);
   const toLayers = new Set(toRev.geometry?.layers || []);
 
+  // Spatial + layer matching for Rev 1 vs Rev 2 visual overlay diff
+  const fromPolys = (fromRev.geometry?.polygons || []).filter((p) => p.points.length >= 3 && p.area > 1e-6);
+  const toPolys = (toRev.geometry?.polygons || []).filter((p) => p.points.length >= 3 && p.area > 1e-6);
+  const fromScale = fromRev.geometry?.scaleToMeters || 1;
+  const toScale = toRev.geometry?.scaleToMeters || 1;
+
+  const fromBoxes = fromPolys.map((p) => polygonBoxInMeters(p, fromScale));
+  const toBoxes = toPolys.map((p) => polygonBoxInMeters(p, toScale));
+
+  const matchedFromIdx = new Set<number>();
+  const addedPolygonIds: string[] = [];
+  const modifiedPolygonIds: string[] = [];
+  const unchangedPolygonIds: string[] = [];
+
+  for (let ti = 0; ti < toPolys.length; ti++) {
+    const tp = toPolys[ti];
+    const tpCxM = tp.centroid.x * toScale;
+    const tpCyM = tp.centroid.y * toScale;
+    const tpAreaM2 = tp.area * toScale * toScale;
+
+    let bestFi = -1;
+    let bestScore = Infinity;
+
+    for (let fi = 0; fi < fromPolys.length; fi++) {
+      if (matchedFromIdx.has(fi)) continue;
+      const fp = fromPolys[fi];
+      const sameLayer = fp.layer === tp.layer;
+      const distM = Math.hypot(tpCxM - fp.centroid.x * fromScale, tpCyM - fp.centroid.y * fromScale);
+      const overlap = sameLayer ? boxOverlapRatioM(fromBoxes[fi], toBoxes[ti]) : 0;
+
+      if (distM <= 0.25 || (sameLayer && overlap >= 0.45)) {
+        const layerPenalty = sameLayer ? 0 : 0.2;
+        const score = distM + layerPenalty - overlap * 0.1;
+        if (score < bestScore) {
+          bestScore = score;
+          bestFi = fi;
+        }
+      }
+    }
+
+    if (bestFi === -1) {
+      addedPolygonIds.push(tp.id);
+    } else {
+      matchedFromIdx.add(bestFi);
+      const fp = fromPolys[bestFi];
+      const fpAreaM2 = fp.area * fromScale * fromScale;
+      const relAreaDiff = Math.abs(tpAreaM2 - fpAreaM2) / Math.max(fpAreaM2, tpAreaM2, 1e-6);
+      if (relAreaDiff > 0.02 || fp.layer !== tp.layer) {
+        modifiedPolygonIds.push(tp.id);
+      } else {
+        unchangedPolygonIds.push(tp.id);
+      }
+    }
+  }
+
+  // Convert unmatched Rev 1 polygons into Rev 2 coordinate units for direct overlay rendering
+  const coordFactor = toScale > 0 ? fromScale / toScale : 1;
+  const removedPolygons: ExtractedPolygon[] = fromPolys
+    .filter((_, fi) => !matchedFromIdx.has(fi))
+    .map((fp) =>
+      Math.abs(coordFactor - 1) < 1e-5
+        ? fp
+        : {
+            ...fp,
+            points: fp.points.map((pt) => ({ x: pt.x * coordFactor, y: pt.y * coordFactor })),
+            centroid: { x: fp.centroid.x * coordFactor, y: fp.centroid.y * coordFactor },
+            area: fp.area * coordFactor * coordFactor,
+            perimeter: fp.perimeter * coordFactor,
+          },
+    );
+
   return {
     fromVersion: fromRev.versionLabel,
     toVersion: toRev.versionLabel,
@@ -2093,6 +2190,12 @@ export function diffRevisions(fromRev: ProjectRevision, toRev: ProjectRevision):
       circlesDelta: (toRev.geometry?.stats.totalCircles ?? 0) - (fromRev.geometry?.stats.totalCircles ?? 0),
       addedLayers: Array.from(toLayers).filter((l) => !fromLayers.has(l)),
       removedLayers: Array.from(fromLayers).filter((l) => !toLayers.has(l)),
+    },
+    visualDiff: {
+      addedPolygonIds,
+      modifiedPolygonIds,
+      unchangedPolygonIds,
+      removedPolygons,
     },
   };
 }

@@ -274,6 +274,13 @@ export interface ProjectRevision {
   storagePath?: string;
 }
 
+export interface RevisionVisualDiff {
+  addedPolygonIds: string[];
+  modifiedPolygonIds: string[];
+  unchangedPolygonIds: string[];
+  removedPolygons: ExtractedPolygon[];
+}
+
 export interface RevisionDiffSummary {
   fromVersion: string;
   toVersion: string;
@@ -295,6 +302,7 @@ export interface RevisionDiffSummary {
     addedLayers: string[];
     removedLayers: string[];
   };
+  visualDiff?: RevisionVisualDiff;
 }
 
 export type ConcreteGrade = 'M15' | 'M20' | 'M25' | 'M30';

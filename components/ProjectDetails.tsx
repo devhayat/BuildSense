@@ -1520,15 +1520,56 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
                     {revisionDiff && (
                       <div className="space-y-4">
                         <div className="p-4 bg-slate-900 text-white rounded-2xl flex flex-wrap items-center justify-between gap-4">
-                          <span className="text-xs font-bold uppercase tracking-wider">
-                            Net Cost Delta ({revisionDiff.fromVersion} → {revisionDiff.toVersion})
-                          </span>
+                          <div>
+                            <span className="text-xs font-bold uppercase tracking-wider block">
+                              Net Cost Delta ({revisionDiff.fromVersion} → {revisionDiff.toVersion})
+                            </span>
+                            {revisionDiff.visualDiff && (
+                              <div className="flex flex-wrap gap-1.5 mt-2 text-[10px] font-black">
+                                <span className="px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                                  +{revisionDiff.visualDiff.addedPolygonIds.length} Added
+                                </span>
+                                <span className="px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                                  ~{revisionDiff.visualDiff.modifiedPolygonIds.length} Modified
+                                </span>
+                                <span className="px-2 py-0.5 rounded-md bg-red-500/20 text-red-300 border border-red-500/30">
+                                  -{revisionDiff.visualDiff.removedPolygons.length} Removed
+                                </span>
+                                <span className="px-2 py-0.5 rounded-md bg-slate-800 text-slate-300">
+                                  {revisionDiff.visualDiff.unchangedPolygonIds.length} Unchanged
+                                </span>
+                              </div>
+                            )}
+                          </div>
                           <span className={`text-xl font-black ${revisionDiff.deltaTotalCost > 0 ? 'text-red-400' : 'text-emerald-400'}`}>
                             {revisionDiff.deltaTotalCost >= 0 ? '+' : ''}
                             {currencySymbol}
                             {revisionDiff.deltaTotalCost.toLocaleString()}
                           </span>
                         </div>
+
+                        {(() => {
+                          const toRevObj = project.revisions?.find((r) => r.id === diffToId);
+                          if (!toRevObj?.geometry || !revisionDiff.visualDiff) return null;
+                          return (
+                            <div className="space-y-2">
+                              <div className="flex items-center justify-between text-[11px] font-black uppercase tracking-wider text-slate-500">
+                                <span>Visual Plan Overlay ({revisionDiff.fromVersion} vs {revisionDiff.toVersion})</span>
+                                <span className="text-[10px] font-semibold normal-case text-slate-400">
+                                  Green = added • Amber = resized • Dashed Red = removed
+                                </span>
+                              </div>
+                              <CADViewer
+                                geometry={toRevObj.geometry}
+                                diffOverlay={{
+                                  addedIds: new Set(revisionDiff.visualDiff.addedPolygonIds),
+                                  modifiedIds: new Set(revisionDiff.visualDiff.modifiedPolygonIds),
+                                  removedPolygons: revisionDiff.visualDiff.removedPolygons,
+                                }}
+                              />
+                            </div>
+                          );
+                        })()}
 
                         <div className="border border-slate-200 rounded-2xl overflow-hidden">
                           <table className="w-full text-left text-xs">
