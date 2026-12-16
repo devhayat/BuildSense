@@ -143,6 +143,32 @@ describe('DXF Parser & Deterministic Calculation Engine', () => {
     expect(canCreateNewProject({ ...trial, planId: 'pro', maxProjects: null }, 25).allowed).toBe(true);
   });
 
+  it('extracts closed HATCH boundary polygons without duplicating matching polylines', () => {
+    const dxfWithHatch = [
+      '0', 'SECTION', '2', 'HEADER', '9', '$INSUNITS', '70', '6', '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES',
+      // Standalone HATCH on S-SLAB (4m x 3m = 12 m²)
+      '0', 'HATCH', '8', 'S-SLAB', '91', '1', '92', '2', '72', '0', '73', '1', '93', '4',
+      '10', '0', '20', '0',
+      '10', '4', '20', '0',
+      '10', '4', '20', '3',
+      '10', '0', '20', '3',
+      '97', '0',
+      // Matching LWPOLYLINE + duplicate HATCH on S-COL (should keep only 1 column polygon!)
+      '0', 'LWPOLYLINE', '8', 'S-COL', '90', '4', '70', '1',
+      '10', '0', '20', '0', '10', '0.3', '20', '0', '10', '0.3', '20', '0.45', '10', '0', '20', '0.45',
+      '0', 'HATCH', '8', 'S-COL', '91', '1', '92', '2', '72', '0', '73', '1', '93', '4',
+      '10', '0', '20', '0', '10', '0.3', '20', '0', '10', '0.3', '20', '0.45', '10', '0', '20', '0.45',
+      '97', '0',
+      '0', 'ENDSEC', '0', 'EOF',
+    ].join('\n');
+
+    const geom = parseDXF(dxfWithHatch);
+    expect(geom.polygons.length).toBe(2);
+    const slab = geom.polygons.find((p) => p.layer === 'S-SLAB');
+    expect(slab?.area).toBeCloseTo(12, 3);
+  });
+
   it('classifies L-shaped walls and large footings (> 4 m²) accurately without misclassifying as slab', () => {
     // 2.5m x 2.5m footing (6.25 m² > 4 m²) should classify as footing, not slab
     const footingPoly = {

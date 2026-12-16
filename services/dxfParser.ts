@@ -625,6 +625,26 @@ export function parseDXF(dxfContent: string, options: ParseDXFOptions = {}): Ext
     processEntity(entity, IDENTITY_TRANSFORM, undefined, undefined, 0);
   }
 
+  // Extract HATCH boundary loops (dxf-parser does not register a HATCH entity handler)
+  const hatchPolys = extractHatchBoundaries(dxfContent);
+  for (const hp of hatchPolys) {
+    const duplicate = polygons.some(
+      (existing) =>
+        existing.layer === hp.layer &&
+        dist(existing.centroid, hp.centroid) < 0.02 &&
+        Math.abs(existing.area - hp.area) / Math.max(existing.area, hp.area, 1e-6) < 0.01,
+    );
+    if (!duplicate) {
+      rawEntityCount++;
+      const stat = ensureLayerStat(hp.layer);
+      polygons.push({
+        ...hp,
+        id: `hatch_poly_${polygons.length}`,
+      });
+      stat.polygonCount++;
+    }
+  }
+
   // Compute bounding box across all extracted geometry
   const allPoints: Point2D[] = [
     ...polygons.flatMap((p) => p.points),
@@ -711,6 +731,148 @@ function normalizeUnit(unit: string): string {
   if (u === 'mm') return 'mm';
   if (u === 'm') return 'm';
   return 'unknown';
+}
+
+/**
+ * Lightweight ASCII DXF HATCH boundary scanner supporting both Polyline paths
+ * (pathTypeFlag & 2) and Line/Arc Edge paths.
+ */
+function extractHatchBoundaries(dxfContent: string): Omit<ExtractedPolygon, 'id'>[] {
+  const rawLines = dxfContent.split(/\r\n|\r|\n/g);
+  const out: Omit<ExtractedPolygon, 'id'>[] = [];
+  let inEntities = false;
+  let i = 0;
+
+  const readPair = (): { code: number; val: string } | null => {
+    if (i + 1 >= rawLines.length) return null;
+    const code = parseInt(rawLines[i].trim(), 10);
+    const val = rawLines[i + 1].trim();
+    i += 2;
+    return isNaN(code) ? null : { code, val };
+  };
+
+  while (i + 1 < rawLines.length) {
+    const g = readPair();
+    if (!g) continue;
+    if (g.code === 0 && g.val === 'SECTION') {
+      const next = readPair();
+      if (next && next.code === 2 && next.val === 'ENTITIES') {
+        inEntities = true;
+      }
+      continue;
+    }
+    if (g.code === 0 && g.val === 'ENDSEC') {
+      inEntities = false;
+      continue;
+    }
+    if (!inEntities || g.code !== 0 || g.val !== 'HATCH') continue;
+
+    let layer = '0';
+    let readingBoundary = false;
+    let isPolylinePath = false;
+    let remainingItems = 0;
+    let currentPts: Point2D[] = [];
+    let pendingX: number | null = null;
+    let edgeType = 0;
+    let edgeStart: Point2D | null = null;
+    let edgeEnd: Point2D | null = null;
+    let arcRadius = 0;
+    let arcStartDeg = 0;
+    let arcEndDeg = 0;
+
+    const flushLoop = () => {
+      if (currentPts.length >= 3) {
+        const clean = deduplicateAdjacentPoints(currentPts);
+        const area = shoelaceArea(clean);
+        if (clean.length >= 3 && area > 1e-6) {
+          out.push({
+            layer,
+            points: clean,
+            isClosed: true,
+            area,
+            perimeter: polyPerimeter(clean),
+            centroid: polyCentroid(clean),
+          });
+        }
+      }
+      currentPts = [];
+      pendingX = null;
+      edgeType = 0;
+      edgeStart = null;
+      edgeEnd = null;
+    };
+
+    while (i + 1 < rawLines.length) {
+      const codePreview = parseInt(rawLines[i].trim(), 10);
+      if (codePreview === 0) break;
+      const pair = readPair();
+      if (!pair) break;
+
+      if (pair.code === 8 && !readingBoundary) {
+        layer = pair.val || '0';
+      } else if (pair.code === 92) {
+        flushLoop();
+        readingBoundary = true;
+        const flags = parseInt(pair.val, 10) || 0;
+        isPolylinePath = (flags & 2) !== 0;
+        remainingItems = 0;
+      } else if (readingBoundary && pair.code === 93) {
+        remainingItems = parseInt(pair.val, 10) || 0;
+      } else if (readingBoundary && !isPolylinePath && pair.code === 72) {
+        edgeType = parseInt(pair.val, 10) || 0;
+        edgeStart = null;
+        edgeEnd = null;
+      } else if (readingBoundary && pair.code === 10) {
+        pendingX = parseFloat(pair.val);
+      } else if (readingBoundary && pair.code === 20 && pendingX !== null) {
+        const pt = { x: pendingX, y: parseFloat(pair.val) || 0 };
+        pendingX = null;
+        if (isPolylinePath) {
+          currentPts.push(pt);
+          if (remainingItems > 0) remainingItems--;
+        } else if (edgeType === 1) {
+          edgeStart = pt;
+          if (currentPts.length === 0) currentPts.push(pt);
+        } else if (edgeType === 2) {
+          edgeStart = pt; // center
+        }
+      } else if (readingBoundary && !isPolylinePath && pair.code === 11) {
+        edgeEnd = { x: parseFloat(pair.val) || 0, y: 0 };
+      } else if (readingBoundary && !isPolylinePath && pair.code === 21 && edgeEnd) {
+        edgeEnd.y = parseFloat(pair.val) || 0;
+        if (edgeType === 1 && edgeStart) {
+          currentPts.push(edgeEnd);
+          if (remainingItems > 0) remainingItems--;
+        }
+      } else if (readingBoundary && !isPolylinePath && edgeType === 2 && pair.code === 40) {
+        arcRadius = parseFloat(pair.val) || 0;
+      } else if (readingBoundary && !isPolylinePath && edgeType === 2 && pair.code === 50) {
+        arcStartDeg = parseFloat(pair.val) || 0;
+      } else if (readingBoundary && !isPolylinePath && edgeType === 2 && pair.code === 51) {
+        arcEndDeg = parseFloat(pair.val) || 0;
+        if (edgeStart && arcRadius > 0) {
+          const sRad = (arcStartDeg * Math.PI) / 180;
+          const eRad = (arcEndDeg * Math.PI) / 180;
+          const span = eRad >= sRad ? eRad - sRad : eRad + Math.PI * 2 - sRad;
+          for (let step = 0; step <= 6; step++) {
+            const ang = sRad + (span * step) / 6;
+            currentPts.push({
+              x: edgeStart.x + arcRadius * Math.cos(ang),
+              y: edgeStart.y + arcRadius * Math.sin(ang),
+            });
+          }
+          if (remainingItems > 0) remainingItems--;
+        }
+      } else if (readingBoundary && (pair.code === 97 || pair.code === 75 || pair.code === 76)) {
+        // Post-boundary HATCH properties started
+        flushLoop();
+        readingBoundary = false;
+      }
+    }
+    flushLoop();
+  }
+
+  return out;
 }
 
 function detectDrawingUnit(

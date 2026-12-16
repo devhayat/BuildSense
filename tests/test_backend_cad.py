@@ -46,6 +46,29 @@ def test_ezdxf_block_and_unit_extraction():
     assert any("150 THK" in t["text"] for t in res["texts"])
 
 
+def test_ezdxf_hatch_boundary_extraction():
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 6  # meters
+    msp = doc.modelspace()
+    hatch = msp.add_hatch(dxfattribs={"layer": "S-SLAB"})
+    hatch.paths.add_polyline_path([(0, 0), (5, 0), (5, 4), (0, 4)], is_closed=True)
+    # Also add an edge-path hatch on S-FOOTING
+    h2 = msp.add_hatch(dxfattribs={"layer": "S-FOOTING"})
+    ep = h2.paths.add_edge_path()
+    ep.add_line((10, 10), (12, 10))
+    ep.add_line((12, 10), (12, 12))
+    ep.add_line((12, 12), (10, 12))
+    ep.add_line((10, 12), (10, 10))
+
+    import io
+    buf = io.StringIO()
+    doc.write(buf)
+    res = parse_dxf_bytes(buf.getvalue().encode("utf-8"))
+    assert res["stats"]["totalPolygons"] == 2
+    assert any(abs(p["area"] - 20.0) < 0.01 and p["layer"] == "S-SLAB" for p in res["polygons"])
+    assert any(abs(p["area"] - 4.0) < 0.01 and p["layer"] == "S-FOOTING" for p in res["polygons"])
+
+
 def test_pdf_vector_extraction_and_preview():
     res = parse_pdf_bytes(_build_test_pdf_bytes())
     assert res["sourceFormat"] == "pdf-vector"

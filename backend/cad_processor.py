@@ -341,6 +341,37 @@ def parse_dxf_bytes(
                 pass
             return
 
+        if etype == "HATCH":
+            try:
+                for p_obj in ezdxf_path.from_hatch(entity):
+                    pts = [{"x": float(v.x), "y": float(v.y)} for v in p_obj.flattening(0.05)]
+                    clean = _dedup_points(pts)
+                    if len(clean) >= 3:
+                        area = _shoelace_area(clean)
+                        if area > 1e-6:
+                            c_pt = _centroid(clean)
+                            dup = any(
+                                ex["layer"] == layer
+                                and _dist(ex["centroid"], c_pt) < 0.02
+                                and abs(ex["area"] - area) / max(ex["area"], area, 1e-6) < 0.01
+                                for ex in polygons
+                            )
+                            if not dup:
+                                polygons.append({
+                                    "id": f"hatch_poly_{len(polygons)}",
+                                    "layer": layer,
+                                    "points": clean,
+                                    "isClosed": True,
+                                    "area": area,
+                                    "perimeter": _perimeter(clean),
+                                    "centroid": c_pt,
+                                    "sourceBlock": source_block,
+                                })
+                                stat["polygonCount"] += 1
+            except Exception:
+                pass
+            return
+
         if etype == "CIRCLE":
             c = entity.dxf.center
             r = float(entity.dxf.radius)
