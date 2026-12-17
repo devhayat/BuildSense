@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BOQItem,
   CADLayerMapping,
+  CommercialConfig,
   ConcreteGrade,
   DrawingUnit,
   ElementClassification,
@@ -57,6 +58,8 @@ import {
   calculateMaterialProcurement,
   classifyLayerByRules,
   addManualTraceToGeometry,
+  computeCommercialSummary,
+  DEFAULT_COMMERCIAL_CONFIG,
   diffRevisions,
   generateFullTakeoff,
   mergeSchedules,
@@ -244,6 +247,19 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
 
   const totalBoqCost = useMemo(() => boqData.reduce((s, item) => s + item.total, 0), [boqData]);
 
+  const commercialConfig: CommercialConfig = useMemo(
+    () => ({
+      ...DEFAULT_COMMERCIAL_CONFIG,
+      ...(project.commercial || {}),
+    }),
+    [project.commercial],
+  );
+
+  const commercialSummary = useMemo(
+    () => computeCommercialSummary(boqData, commercialConfig, activeGeometry, project.floors),
+    [boqData, commercialConfig, activeGeometry, project.floors],
+  );
+
   const costData = useMemo(() => {
     const categories: Record<string, number> = {};
     boqData.forEach((item) => {
@@ -276,6 +292,10 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
     };
 
     const takeoff = generateFullTakeoff(geometry, mergedConfig);
+    const manualCustomItems = (mergedProject.boq || []).filter((item) => item.dataSource === 'manual');
+    const combinedBoq = [...takeoff.boq, ...manualCustomItems];
+    const combinedTotal = Math.round(combinedBoq.reduce((s, item) => s + item.total, 0));
+
     const nextRevs = (mergedProject.revisions || []).map((rev) =>
       rev.id === (mergedProject.activeRevisionId || activeRevision?.id)
         ? {
@@ -283,17 +303,17 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
             geometry,
             layerMappings: mergedProject.layerMappings,
             schedules: takeoff.schedules,
-            boq: takeoff.boq,
+            boq: combinedBoq,
             steelDetails: takeoff.steelDetails,
             errors: takeoff.errors,
-            totalCost: takeoff.totalCost,
+            totalCost: combinedTotal,
           }
         : rev,
     );
 
     updateProject({
       ...mergedProject,
-      boq: takeoff.boq,
+      boq: combinedBoq,
       steelDetails: takeoff.steelDetails,
       schedules: takeoff.schedules,
       errors: takeoff.errors,
@@ -622,6 +642,21 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
     recalculateFromGeometry(activeGeometry, { entityOverrides: updatedOverrides });
   };
 
+  const syncBoqRevision = (updatedBoq: BOQItem[], extra?: Partial<Project>) => {
+    const revTotal = Math.round(updatedBoq.reduce((s, i) => s + i.total, 0));
+    const nextRevs = (project.revisions || []).map((rev) =>
+      rev.id === activeRevision?.id
+        ? { ...rev, boq: updatedBoq, totalCost: revTotal }
+        : rev,
+    );
+    updateProject({
+      ...project,
+      ...extra,
+      boq: updatedBoq,
+      revisions: nextRevs,
+    });
+  };
+
   const handleUpdateItemRate = (itemId: string, newRate: number) => {
     const updatedBoq = boqData.map((item) =>
       item.id === itemId
@@ -633,7 +668,46 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
           }
         : item,
     );
-    updateProject({ ...project, boq: updatedBoq });
+    syncBoqRevision(updatedBoq);
+  };
+
+  const handleUpdateCommercial = (nextCommercial: CommercialConfig) => {
+    updateProject({
+      ...project,
+      commercial: nextCommercial,
+    });
+  };
+
+  const handleAddCustomBoqItem = (draft: {
+    category: string;
+    description: string;
+    quantity: number;
+    unit: string;
+    rate: number;
+  }) => {
+    const baseItems = project.isDemoData && (!project.boq || project.boq.length === 0) ? [] : boqData;
+    const total = Math.round(draft.quantity * draft.rate);
+    const customItem: BOQItem = {
+      id: `custom_boq_${Date.now().toString(36)}`,
+      category: draft.category,
+      description: draft.description,
+      quantity: draft.quantity,
+      unit: draft.unit,
+      rate: draft.rate,
+      total,
+      confidence: 100,
+      reasoning: `Custom ${draft.category} tender allowance added by engineer/contractor.`,
+      dataSource: 'manual',
+      rateSource: 'Contractor Estimate',
+    };
+    const updatedBoq = [...baseItems, customItem];
+    syncBoqRevision(updatedBoq, { isDemoData: false });
+    setAnalysisNotice(`Added ${draft.category} custom tender item (${currencySymbol}${total.toLocaleString()}).`);
+  };
+
+  const handleDeleteCustomBoqItem = (itemId: string) => {
+    const updatedBoq = boqData.filter((i) => i.id !== itemId);
+    syncBoqRevision(updatedBoq);
   };
 
   const handleRateCardSwitch = (cardId: string) => {
@@ -1239,6 +1313,11 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
                 selectedItemId={selectedBoqItemId}
                 onHighlightItem={handleHighlightBoqItem}
                 onUpdateRate={handleUpdateItemRate}
+                commercial={commercialConfig}
+                commercialSummary={commercialSummary}
+                onUpdateCommercial={handleUpdateCommercial}
+                onAddCustomItem={handleAddCustomBoqItem}
+                onDeleteCustomItem={handleDeleteCustomBoqItem}
               />
             )}
 
