@@ -208,6 +208,7 @@ const App: React.FC = () => {
             onBack={() => setActiveTab('dashboard')}
             userRole={user.role}
             rateCards={rateCards}
+            appSettings={settings}
             updateProject={updateProject}
             onUploadFileToCloud={user.authMode === 'firebase' ? handleUploadFileToCloud : undefined}
           />

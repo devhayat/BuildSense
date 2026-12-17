@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { AuthUser, BillingSubscription, RateCard } from '../types';
 import { AppSettings, clearAllData } from '../services/storage';
+import { DEFAULT_PAYMENT_MILESTONES } from '../services/calculationEngine';
 import { checkBackendHealth, BackendHealth } from '../services/cadApi';
 import { isFirebaseConfigured } from '../services/firebase';
-import { CheckCircle2, Cloud, CreditCard, Database, RotateCcw, Server, Sliders, XCircle } from 'lucide-react';
+import { Building2, CheckCircle2, Cloud, CreditCard, Database, Plus, RotateCcw, Server, Sliders, Trash2, XCircle } from 'lucide-react';
 
 interface SettingsProps {
   settings: AppSettings;
@@ -196,6 +197,139 @@ export const Settings: React.FC<SettingsProps> = ({
               onChange={(e) => onUpdateSettings({ ...settings, defaultExcavationDepth: parseFloat(e.target.value) || 1.5 })}
               className="mt-1 w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 font-bold"
             />
+          </div>
+        </div>
+      </div>
+
+      {/* Contractor Company Letterhead & Payment Milestone Defaults */}
+      <div className="bg-white border border-slate-200 rounded-[2rem] p-6 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-black text-slate-900 flex items-center gap-2">
+              <Building2 size={18} className="text-indigo-600" /> Company Letterhead & Client Bid Defaults
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Printed on all client-facing Excel tender quotes and PDF proposals.
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+          <div>
+            <label className="text-[10px] font-black text-slate-400 uppercase">Company / Firm Name</label>
+            <input
+              type="text"
+              placeholder="Apex Civil & Infra Pvt. Ltd."
+              value={settings.firmName || ''}
+              onChange={(e) => onUpdateSettings({ ...settings, firmName: e.target.value })}
+              className="mt-1 w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 font-bold"
+            />
+          </div>
+          <div>
+            <label className="text-[10px] font-black text-slate-400 uppercase">GSTIN / License No.</label>
+            <input
+              type="text"
+              placeholder="27AAACA1234A1Z5"
+              value={settings.firmGstin || ''}
+              onChange={(e) => onUpdateSettings({ ...settings, firmGstin: e.target.value })}
+              className="mt-1 w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 font-bold"
+            />
+          </div>
+          <div>
+            <label className="text-[10px] font-black text-slate-400 uppercase">Office Address / Phone</label>
+            <input
+              type="text"
+              placeholder="Andheri East, Mumbai • +91-98xxx"
+              value={settings.firmAddress || ''}
+              onChange={(e) => onUpdateSettings({ ...settings, firmAddress: e.target.value })}
+              className="mt-1 w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 font-bold"
+            />
+          </div>
+        </div>
+
+        <div className="text-xs">
+          <label className="text-[10px] font-black text-slate-400 uppercase">Standard Quote Terms & Validity</label>
+          <input
+            type="text"
+            value={settings.defaultPaymentTerms || ''}
+            onChange={(e) => onUpdateSettings({ ...settings, defaultPaymentTerms: e.target.value })}
+            className="mt-1 w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 font-medium"
+          />
+        </div>
+
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <label className="text-[10px] font-black text-slate-400 uppercase">
+              Payment Milestone Schedule ({(settings.defaultMilestones || DEFAULT_PAYMENT_MILESTONES).reduce((s, m) => s + m.percent, 0)}% Total)
+            </label>
+            <button
+              type="button"
+              onClick={() => {
+                const cur = settings.defaultMilestones || DEFAULT_PAYMENT_MILESTONES;
+                onUpdateSettings({
+                  ...settings,
+                  defaultMilestones: [
+                    ...cur,
+                    { id: `ms_${Date.now()}`, label: 'Custom Construction Stage', percent: 10, stageNote: 'On verification' },
+                  ],
+                });
+              }}
+              className="inline-flex items-center gap-1 text-[11px] font-black text-indigo-600 hover:underline"
+            >
+              <Plus size={12} /> Add Milestone
+            </button>
+          </div>
+          <div className="space-y-2">
+            {(settings.defaultMilestones || DEFAULT_PAYMENT_MILESTONES).map((ms, idx) => (
+              <div key={ms.id} className="grid grid-cols-12 gap-2 items-center text-xs">
+                <input
+                  type="text"
+                  value={ms.label}
+                  onChange={(e) => {
+                    const next = [...(settings.defaultMilestones || DEFAULT_PAYMENT_MILESTONES)];
+                    next[idx] = { ...ms, label: e.target.value };
+                    onUpdateSettings({ ...settings, defaultMilestones: next });
+                  }}
+                  className="col-span-6 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 font-bold"
+                />
+                <input
+                  type="text"
+                  value={ms.stageNote || ''}
+                  placeholder="Trigger condition"
+                  onChange={(e) => {
+                    const next = [...(settings.defaultMilestones || DEFAULT_PAYMENT_MILESTONES)];
+                    next[idx] = { ...ms, stageNote: e.target.value };
+                    onUpdateSettings({ ...settings, defaultMilestones: next });
+                  }}
+                  className="col-span-4 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-slate-600"
+                />
+                <div className="col-span-2 flex items-center gap-1">
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={ms.percent}
+                    onChange={(e) => {
+                      const next = [...(settings.defaultMilestones || DEFAULT_PAYMENT_MILESTONES)];
+                      next[idx] = { ...ms, percent: Math.max(0, parseFloat(e.target.value) || 0) };
+                      onUpdateSettings({ ...settings, defaultMilestones: next });
+                    }}
+                    className="w-16 bg-slate-50 border border-slate-200 rounded-lg px-2 py-1.5 font-black text-right"
+                  />
+                  <span className="text-slate-400">%</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = (settings.defaultMilestones || DEFAULT_PAYMENT_MILESTONES).filter((_, i) => i !== idx);
+                      onUpdateSettings({ ...settings, defaultMilestones: next });
+                    }}
+                    className="p-1 text-slate-400 hover:text-red-600"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       </div>

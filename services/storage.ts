@@ -17,8 +17,9 @@ import {
   setDoc,
 } from 'firebase/firestore';
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
-import { AuthUser, Project, ProjectTemplate, RateCard } from '../types';
+import { AuthUser, PaymentMilestone, Project, ProjectTemplate, RateCard } from '../types';
 import { DEFAULT_RATE_CARDS } from '../constants';
+import { DEFAULT_PAYMENT_MILESTONES } from './calculationEngine';
 import { getFirebaseServices } from './firebase';
 
 const STORAGE_KEYS = {
@@ -41,6 +42,11 @@ export interface AppSettings {
   defaultWallThickness: number;
   activeRateCardId: string;
   showDemoWarnings: boolean;
+  firmName?: string;
+  firmGstin?: string;
+  firmAddress?: string;
+  defaultPaymentTerms?: string;
+  defaultMilestones?: PaymentMilestone[];
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -53,6 +59,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
   defaultWallThickness: 0.23,
   activeRateCardId: 'rc_india_dsr',
   showDemoWarnings: true,
+  firmName: '',
+  firmGstin: '',
+  firmAddress: '',
+  defaultPaymentTerms: 'Validity: 30 days from quote date. Prices exclude external utility connections unless stated.',
+  defaultMilestones: DEFAULT_PAYMENT_MILESTONES,
 };
 
 // ============================================================

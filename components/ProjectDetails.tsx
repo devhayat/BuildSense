@@ -54,12 +54,14 @@ import { DEFAULT_RATE_CARDS, MOCK_BOQ, MOCK_STEEL_DETAILS, getRoleTheme } from '
 import { parseCADUpload, inspectPDFPages } from '../services/cadApi';
 import { getScaleToMeters } from '../services/dxfParser';
 import { buildSampleResidentialDXF } from '../services/sampleDxf';
+import { AppSettings } from '../services/storage';
 import {
   calculateMaterialProcurement,
   classifyLayerByRules,
   addManualTraceToGeometry,
   computeCommercialSummary,
   DEFAULT_COMMERCIAL_CONFIG,
+  DEFAULT_PAYMENT_MILESTONES,
   diffRevisions,
   generateFullTakeoff,
   mergeSchedules,
@@ -79,6 +81,7 @@ interface ProjectDetailsProps {
   onBack: () => void;
   userRole: string;
   rateCards: RateCard[];
+  appSettings?: AppSettings;
   updateProject: (p: Project) => void;
   onUploadFileToCloud?: (projectId: string, revisionId: string, file: File) => Promise<{ storagePath?: string; downloadUrl?: string }>;
 }
@@ -88,6 +91,7 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
   onBack,
   userRole,
   rateCards,
+  appSettings,
   updateProject,
   onUploadFileToCloud,
 }) => {
@@ -250,9 +254,14 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
   const commercialConfig: CommercialConfig = useMemo(
     () => ({
       ...DEFAULT_COMMERCIAL_CONFIG,
+      firmName: appSettings?.firmName || '',
+      firmGstin: appSettings?.firmGstin || '',
+      firmAddress: appSettings?.firmAddress || '',
+      paymentTerms: appSettings?.defaultPaymentTerms || '',
+      milestones: appSettings?.defaultMilestones || DEFAULT_PAYMENT_MILESTONES,
       ...(project.commercial || {}),
     }),
-    [project.commercial],
+    [project.commercial, appSettings],
   );
 
   const commercialSummary = useMemo(
@@ -1994,6 +2003,63 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
                       </button>
                     ))}
                   </div>
+                </div>
+              )}
+
+              {(exportOptions.format === 'xlsx' || exportOptions.format === 'pdf') && (
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl space-y-3 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">
+                      Client Quotation Branding & Summary
+                    </span>
+                    <span className="font-black text-indigo-600">
+                      Bid Total: {currencySymbol}
+                      {commercialSummary.grandTotal.toLocaleString()}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div>
+                      <label className="text-[10px] font-bold text-slate-400 uppercase">Prepared For (Client)</label>
+                      <input
+                        type="text"
+                        placeholder="Client / Developer Name"
+                        value={commercialConfig.clientName || ''}
+                        onChange={(e) =>
+                          handleUpdateCommercial({ ...commercialConfig, clientName: e.target.value })
+                        }
+                        className="mt-1 w-full bg-white border border-slate-200 rounded-xl px-2.5 py-1.5 font-bold"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] font-bold text-slate-400 uppercase">Contractor Firm</label>
+                      <input
+                        type="text"
+                        placeholder="Firm Name (or set in Settings)"
+                        value={commercialConfig.firmName || ''}
+                        onChange={(e) =>
+                          handleUpdateCommercial({ ...commercialConfig, firmName: e.target.value })
+                        }
+                        className="mt-1 w-full bg-white border border-slate-200 rounded-xl px-2.5 py-1.5 font-bold"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] font-bold text-slate-400 uppercase">Firm GSTIN / Reg</label>
+                      <input
+                        type="text"
+                        placeholder="GSTIN / Tax ID"
+                        value={commercialConfig.firmGstin || ''}
+                        onChange={(e) =>
+                          handleUpdateCommercial({ ...commercialConfig, firmGstin: e.target.value })
+                        }
+                        className="mt-1 w-full bg-white border border-slate-200 rounded-xl px-2.5 py-1.5 font-bold"
+                      />
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    Includes Overhead ({commercialSummary.overheadPct}%), Profit ({commercialSummary.profitPct}%),
+                    Contingency ({commercialSummary.contingencyPct}%), GST ({commercialSummary.taxPct}%), and{' '}
+                    {(commercialConfig.milestones || []).length} payment milestones.
+                  </p>
                 </div>
               )}
             </div>
