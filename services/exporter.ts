@@ -6,7 +6,16 @@
  */
 
 import ExcelJS from 'exceljs';
-import { BOQItem, DesignError, ProcurementSchedule, Project, SteelDetail } from '../types';
+import {
+  BOQItem,
+  CommercialConfig,
+  CommercialSummary,
+  DesignError,
+  ProcurementSchedule,
+  Project,
+  SteelDetail,
+} from '../types';
+import { computeCommercialSummary, DEFAULT_PAYMENT_MILESTONES } from './calculationEngine';
 
 function triggerDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -19,29 +28,43 @@ function triggerDownload(blob: Blob, filename: string): void {
   URL.revokeObjectURL(url);
 }
 
-export async function exportProjectExcel(
+export function buildProjectWorkbook(
   project: Project,
   boq: BOQItem[],
   steelDetails: SteelDetail[],
   errors: DesignError[],
   currencySymbol: string,
   procurement?: ProcurementSchedule,
-): Promise<void> {
+  commercial?: CommercialConfig,
+  commercialSummary?: CommercialSummary,
+): ExcelJS.Workbook {
   const wb = new ExcelJS.Workbook();
-  wb.creator = 'BuildSense AI';
+  const firmLabel = commercial?.firmName?.trim() || 'BuildSense AI';
+  wb.creator = firmLabel;
   wb.created = new Date();
 
-  // Sheet 1: Executive Summary
+  const summary =
+    commercialSummary ||
+    computeCommercialSummary(boq, commercial || project.commercial, undefined, project.floors);
+  const milestones =
+    commercial?.milestones && commercial.milestones.length > 0
+      ? commercial.milestones
+      : DEFAULT_PAYMENT_MILESTONES;
+
+  // Sheet 1: Executive Summary & White-Label Commercial Metadata
   const summarySheet = wb.addWorksheet('Executive Summary');
   summarySheet.columns = [
-    { header: 'Field', key: 'field', width: 28 },
-    { header: 'Value', key: 'value', width: 48 },
+    { header: 'Field', key: 'field', width: 30 },
+    { header: 'Value', key: 'value', width: 52 },
   ];
   summarySheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
   summarySheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
 
-  const totalCost = boq.reduce((s, item) => s + item.total, 0);
   summarySheet.addRows([
+    { field: 'Prepared By (Contractor / Firm)', value: firmLabel },
+    ...(commercial?.firmGstin ? [{ field: 'Firm GSTIN / Tax Reg', value: commercial.firmGstin }] : []),
+    ...(commercial?.firmAddress ? [{ field: 'Firm Contact / Address', value: commercial.firmAddress }] : []),
+    ...(commercial?.clientName ? [{ field: 'Prepared For (Client)', value: commercial.clientName }] : []),
     { field: 'Project Name', value: project.name },
     { field: 'Location', value: project.location },
     { field: 'Building Type', value: project.buildingType },
@@ -49,16 +72,29 @@ export async function exportProjectExcel(
     { field: 'Floor Height (m)', value: project.floorHeight ?? 3.0 },
     { field: 'Analysis Mode', value: project.analysisMode || 'demo' },
     { field: 'Currency', value: currencySymbol },
-    { field: 'Estimated BOQ Sub-Total', value: totalCost },
+    { field: 'Direct BOQ Sub-Total', value: summary.directSubTotal },
+    { field: `Site Overhead (${summary.overheadPct}%)`, value: summary.overheadAmount },
+    { field: `Contractor Profit (${summary.profitPct}%)`, value: summary.profitAmount },
+    { field: `Contingency (${summary.contingencyPct}%)`, value: summary.contingencyAmount },
+    { field: 'Pre-Tax Tender Bid', value: summary.preTaxTotal },
+    { field: `GST / Tax (${summary.taxPct}%)`, value: summary.taxAmount },
+    { field: 'GRAND CLIENT QUOTE TOTAL', value: summary.grandTotal },
+    ...(summary.effectiveAreaSqFt > 0
+      ? [
+          { field: 'Built-Up Area (sq.m / sq.ft)', value: `${summary.effectiveAreaSqM} m² (${summary.effectiveAreaSqFt} sq.ft)` },
+          { field: `Benchmark Cost (${currencySymbol}/sq.ft)`, value: summary.costPerSqFt },
+        ]
+      : []),
     { field: 'Project Budget', value: project.budget },
     { field: 'Detected Issues', value: errors.length },
+    ...(commercial?.paymentTerms ? [{ field: 'Quote Terms & Validity', value: commercial.paymentTerms }] : []),
     { field: 'Generated On', value: new Date().toLocaleString() },
   ]);
 
-  // Sheet 2: Bill of Quantities (with live Excel formula for Total)
+  // Sheet 2: Bill of Quantities (with live Excel formulas for Totals, Markups & GST)
   const boqSheet = wb.addWorksheet('BOQ Takeoff');
   boqSheet.columns = [
-    { header: 'Category', key: 'category', width: 16 },
+    { header: 'Category', key: 'category', width: 18 },
     { header: 'Description', key: 'description', width: 46 },
     { header: 'Net Qty', key: 'quantity', width: 14 },
     { header: 'Unit', key: 'unit', width: 10 },
@@ -92,16 +128,116 @@ export async function exportProjectExcel(
     row.getCell('G').numFmt = '#,##0.00';
   });
 
-  const lastDataRow = boq.length + 1;
-  const totalRow = boqSheet.addRow({
-    category: 'TOTAL',
-    description: 'Estimated Construction Cost (BOQ Sub-Total)',
-    total: { formula: `SUM(F2:F${lastDataRow})`, result: totalCost },
+  const lastDataRow = Math.max(2, boq.length + 1);
+  const subTotalRowNum = boq.length + 2;
+  const subRow = boqSheet.addRow({
+    category: 'SUB-TOTAL',
+    description: 'Direct Construction Cost (BOQ Sub-Total)',
+    total:
+      boq.length > 0
+        ? { formula: `SUM(F2:F${lastDataRow})`, result: summary.directSubTotal }
+        : summary.directSubTotal,
   });
-  totalRow.font = { bold: true };
-  totalRow.getCell('F').numFmt = '#,##0.00';
+  subRow.font = { bold: true };
+  subRow.getCell('F').numFmt = '#,##0.00';
 
-  // Sheet 3: Reinforcement BBS
+  const ohRowNum = subTotalRowNum + 1;
+  const ohRow = boqSheet.addRow({
+    category: 'OVERHEAD',
+    description: `Site & General Overhead (${summary.overheadPct}%)`,
+    total: { formula: `F${subTotalRowNum}*${summary.overheadPct / 100}`, result: summary.overheadAmount },
+  });
+  ohRow.getCell('F').numFmt = '#,##0.00';
+
+  const profitRowNum = ohRowNum + 1;
+  const profitRow = boqSheet.addRow({
+    category: 'PROFIT',
+    description: `Contractor Profit Margin (${summary.profitPct}%)`,
+    total: { formula: `F${subTotalRowNum}*${summary.profitPct / 100}`, result: summary.profitAmount },
+  });
+  profitRow.getCell('F').numFmt = '#,##0.00';
+
+  const contRowNum = profitRowNum + 1;
+  const contRow = boqSheet.addRow({
+    category: 'CONTINGENCY',
+    description: `Risk & Price Contingency (${summary.contingencyPct}%)`,
+    total: { formula: `F${subTotalRowNum}*${summary.contingencyPct / 100}`, result: summary.contingencyAmount },
+  });
+  contRow.getCell('F').numFmt = '#,##0.00';
+
+  const preTaxRowNum = contRowNum + 1;
+  const preTaxRow = boqSheet.addRow({
+    category: 'PRE-TAX BID',
+    description: 'Pre-Tax Tender Value',
+    total: { formula: `SUM(F${subTotalRowNum}:F${contRowNum})`, result: summary.preTaxTotal },
+  });
+  preTaxRow.font = { bold: true };
+  preTaxRow.getCell('F').numFmt = '#,##0.00';
+
+  const taxRowNum = preTaxRowNum + 1;
+  const taxRow = boqSheet.addRow({
+    category: 'GST / TAX',
+    description: `Applicable Taxes / GST (${summary.taxPct}%)`,
+    total: { formula: `F${preTaxRowNum}*${summary.taxPct / 100}`, result: summary.taxAmount },
+  });
+  taxRow.getCell('F').numFmt = '#,##0.00';
+
+  const grandTotalRowNum = taxRowNum + 1;
+  const grandRow = boqSheet.addRow({
+    category: 'GRAND TOTAL',
+    description: 'Final Client Tender Quotation Amount',
+    total: { formula: `F${preTaxRowNum}+F${taxRowNum}`, result: summary.grandTotal },
+  });
+  grandRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+  grandRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF312E81' } };
+  grandRow.getCell('F').numFmt = '#,##0.00';
+
+  // Sheet 3: Payment Milestones (linked live to BOQ Takeoff Grand Total)
+  if (milestones.length > 0) {
+    const msSheet = wb.addWorksheet('Payment Milestones');
+    msSheet.columns = [
+      { header: 'Stage #', key: 'stage', width: 10 },
+      { header: 'Milestone Stage', key: 'label', width: 38 },
+      { header: 'Release Condition', key: 'stageNote', width: 34 },
+      { header: 'Share (%)', key: 'percent', width: 14 },
+      { header: `Amount (${currencySymbol})`, key: 'amount', width: 20 },
+    ];
+    msSheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    msSheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+
+    milestones.forEach((m, idx) => {
+      const rNum = idx + 2;
+      const msAmt = Math.round((summary.grandTotal * (m.percent / 100)) * 100) / 100;
+      const r = msSheet.addRow({
+        stage: idx + 1,
+        label: m.label,
+        stageNote: m.stageNote || '',
+        percent: m.percent,
+        amount: {
+          formula: `D${rNum}/100*'BOQ Takeoff'!$F$${grandTotalRowNum}`,
+          result: msAmt,
+        },
+      });
+      r.getCell('E').numFmt = '#,##0.00';
+    });
+
+    const msLastRow = milestones.length + 1;
+    const msSumRow = msSheet.addRow({
+      label: 'TOTAL CONTRACT VALUE',
+      percent: {
+        formula: `SUM(D2:D${msLastRow})`,
+        result: milestones.reduce((s, m) => s + m.percent, 0),
+      },
+      amount: {
+        formula: `SUM(E2:E${msLastRow})`,
+        result: summary.grandTotal,
+      },
+    });
+    msSumRow.font = { bold: true };
+    msSumRow.getCell('E').numFmt = '#,##0.00';
+  }
+
+  // Sheet 4: Reinforcement BBS
   if (steelDetails.length > 0) {
     const steelSheet = wb.addWorksheet('Steel BBS');
     steelSheet.columns = [
@@ -119,7 +255,7 @@ export async function exportProjectExcel(
     steelDetails.forEach((bar) => steelSheet.addRow(bar));
   }
 
-  // Sheet 4: Calculation Derivations Audit Trail
+  // Sheet 5: Calculation Derivations Audit Trail
   const derivSheet = wb.addWorksheet('Derivations & Audit');
   derivSheet.columns = [
     { header: 'BOQ Category', key: 'category', width: 16 },
@@ -145,7 +281,7 @@ export async function exportProjectExcel(
     });
   });
 
-  // Sheet 5: Design Error & Code Checks
+  // Sheet 6: Design Error & Code Checks
   if (errors.length > 0) {
     const errSheet = wb.addWorksheet('Design Checks');
     errSheet.columns = [
@@ -160,7 +296,7 @@ export async function exportProjectExcel(
     errors.forEach((e) => errSheet.addRow(e));
   }
 
-  // Sheet 6: Material & Rebar Procurement Schedule
+  // Sheet 7: Material & Rebar Procurement Schedule
   if (procurement && (procurement.materials.length > 0 || procurement.rebarByDiameter.length > 0)) {
     const procSheet = wb.addWorksheet('Material Procurement');
     procSheet.columns = [
@@ -201,12 +337,35 @@ export async function exportProjectExcel(
     }
   }
 
+  return wb;
+}
+
+export async function exportProjectExcel(
+  project: Project,
+  boq: BOQItem[],
+  steelDetails: SteelDetail[],
+  errors: DesignError[],
+  currencySymbol: string,
+  procurement?: ProcurementSchedule,
+  commercial?: CommercialConfig,
+  commercialSummary?: CommercialSummary,
+): Promise<void> {
+  const wb = buildProjectWorkbook(
+    project,
+    boq,
+    steelDetails,
+    errors,
+    currencySymbol,
+    procurement,
+    commercial,
+    commercialSummary,
+  );
   const buffer = await wb.xlsx.writeBuffer();
   const blob = new Blob([buffer], {
     type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   });
   const safeName = project.name.replace(/[^a-zA-Z0-9_-]+/g, '_');
-  triggerDownload(blob, `BuildSense_BOQ_${safeName}.xlsx`);
+  triggerDownload(blob, `BuildSense_Tender_${safeName}.xlsx`);
 }
 
 export function exportProjectCSV(
@@ -263,6 +422,8 @@ export function printProjectPDFReport(
   errors: DesignError[],
   currencySymbol: string,
   procurement?: ProcurementSchedule,
+  commercial?: CommercialConfig,
+  commercialSummary?: CommercialSummary,
 ): void {
   const win = window.open('', '_blank', 'width=1024,height=768');
   if (!win) {
@@ -270,7 +431,14 @@ export function printProjectPDFReport(
     return;
   }
 
-  const totalCost = boq.reduce((s, i) => s + i.total, 0);
+  const summary =
+    commercialSummary ||
+    computeCommercialSummary(boq, commercial || project.commercial, undefined, project.floors);
+  const milestones =
+    commercial?.milestones && commercial.milestones.length > 0
+      ? commercial.milestones
+      : DEFAULT_PAYMENT_MILESTONES;
+  const firmName = commercial?.firmName?.trim() || 'BuildSense AI';
   const escapeHtml = (s: unknown) =>
     String(s ?? '')
       .replace(/&/g, '&amp;')
@@ -287,6 +455,19 @@ export function printProjectPDFReport(
         <td style="text-align:right">${escapeHtml(currencySymbol)}${i.rate.toLocaleString()}</td>
         <td style="text-align:right"><strong>${escapeHtml(currencySymbol)}${i.total.toLocaleString()}</strong></td>
         <td style="text-align:center">${escapeHtml(i.dataSource)}</td>
+      </tr>`,
+    )
+    .join('');
+
+  const milestoneRows = milestones
+    .map(
+      (m, idx) => `
+      <tr>
+        <td style="text-align:center">${idx + 1}</td>
+        <td><strong>${escapeHtml(m.label)}</strong></td>
+        <td>${escapeHtml(m.stageNote || '')}</td>
+        <td style="text-align:center">${m.percent}%</td>
+        <td style="text-align:right"><strong>${escapeHtml(currencySymbol)}${Math.round(summary.grandTotal * (m.percent / 100)).toLocaleString()}</strong></td>
       </tr>`,
     )
     .join('');
@@ -327,50 +508,86 @@ export function printProjectPDFReport(
   win.document.write(`<!DOCTYPE html>
   <html>
     <head>
-      <title>BuildSense Report - ${escapeHtml(project.name)}</title>
+      <title>${escapeHtml(firmName)} Tender Proposal - ${escapeHtml(project.name)}</title>
       <style>
         body { font-family: Inter, Arial, sans-serif; color: #0f172a; padding: 32px; }
-        h1 { margin: 0; font-size: 24px; }
-        .meta { color: #475569; font-size: 12px; margin-top: 6px; margin-bottom: 24px; }
-        table { width: 100%; border-collapse: collapse; margin-top: 12px; margin-bottom: 24px; font-size: 12px; }
+        .letterhead { display: flex; justify-content: space-between; border-bottom: 3px solid #312e81; padding-bottom: 14px; margin-bottom: 18px; }
+        .brand { font-size: 22px; font-weight: 900; color: #0f172a; }
+        .sub { color: #475569; font-size: 12px; margin-top: 4px; }
+        .meta { color: #475569; font-size: 12px; margin-bottom: 20px; background: #f8fafc; padding: 10px 14px; border-radius: 8px; border: 1px solid #e2e8f0; }
+        table { width: 100%; border-collapse: collapse; margin-top: 10px; margin-bottom: 20px; font-size: 12px; }
         th, td { border: 1px solid #cbd5e1; padding: 8px 10px; vertical-align: top; }
         th { background: #0f172a; color: #fff; text-align: left; font-size: 11px; text-transform: uppercase; }
-        .total { font-size: 18px; font-weight: 800; text-align: right; margin: 16px 0; }
+        .summary-box { width: 340px; margin-left: auto; margin-bottom: 24px; }
+        .summary-box tr.grand td { background: #312e81; color: #fff; font-weight: 900; font-size: 14px; }
+        .sig-row { display: flex; justify-content: space-between; margin-top: 40px; font-size: 12px; }
+        .sig-box { width: 42%; border-top: 1px solid #64748b; padding-top: 8px; }
         @media print { body { padding: 12px; } }
       </style>
     </head>
     <body>
-      <h1>BuildSense AI — Engineering Quantity Takeoff Report</h1>
+      <div class="letterhead">
+        <div>
+          <div class="brand">${escapeHtml(firmName)}</div>
+          <div class="sub">${commercial?.firmGstin ? `GSTIN: ${escapeHtml(commercial.firmGstin)} • ` : ''}${escapeHtml(commercial?.firmAddress || 'Civil Engineering & Quantity Surveying Proposal')}</div>
+        </div>
+        <div style="text-align:right; font-size:12px;">
+          <strong>COMMERCIAL TENDER QUOTATION</strong><br/>
+          Date: ${new Date().toLocaleDateString()}<br/>
+          ${commercial?.clientName ? `Prepared For: <strong>${escapeHtml(commercial.clientName)}</strong>` : ''}
+        </div>
+      </div>
       <div class="meta">
         Project: <strong>${escapeHtml(project.name)}</strong> | Location: ${escapeHtml(project.location)} |
-        Type: ${escapeHtml(project.buildingType)} (${project.floors} Floors) | Mode: ${escapeHtml(project.analysisMode || 'demo')} |
-        Date: ${new Date().toLocaleDateString()}
+        Type: ${escapeHtml(project.buildingType)} (${project.floors} Floors) | Mode: ${escapeHtml(project.analysisMode || 'demo')}
+        ${summary.effectiveAreaSqFt > 0 ? ` | Built-Up Area: ${summary.effectiveAreaSqM} m² (${summary.effectiveAreaSqFt.toLocaleString()} sq.ft)` : ''}
       </div>
       <h2>1. Bill of Quantities (BOQ)</h2>
       <table>
         <thead><tr><th>Item</th><th>Qty</th><th>Unit</th><th>Rate</th><th>Total</th><th>Source</th></tr></thead>
         <tbody>${boqRows}</tbody>
       </table>
-      <div class="total">Estimated Sub-Total: ${escapeHtml(currencySymbol)}${totalCost.toLocaleString()}</div>
+      <table class="summary-box">
+        <tbody>
+          <tr><td>Direct BOQ Sub-Total</td><td style="text-align:right"><strong>${escapeHtml(currencySymbol)}${summary.directSubTotal.toLocaleString()}</strong></td></tr>
+          ${summary.overheadPct > 0 ? `<tr><td>Site Overhead (${summary.overheadPct}%)</td><td style="text-align:right">+${escapeHtml(currencySymbol)}${summary.overheadAmount.toLocaleString()}</td></tr>` : ''}
+          ${summary.profitPct > 0 ? `<tr><td>Contractor Profit (${summary.profitPct}%)</td><td style="text-align:right">+${escapeHtml(currencySymbol)}${summary.profitAmount.toLocaleString()}</td></tr>` : ''}
+          ${summary.contingencyPct > 0 ? `<tr><td>Contingency (${summary.contingencyPct}%)</td><td style="text-align:right">+${escapeHtml(currencySymbol)}${summary.contingencyAmount.toLocaleString()}</td></tr>` : ''}
+          <tr><td>Pre-Tax Bid Value</td><td style="text-align:right"><strong>${escapeHtml(currencySymbol)}${summary.preTaxTotal.toLocaleString()}</strong></td></tr>
+          ${summary.taxPct > 0 ? `<tr><td>GST / Tax (${summary.taxPct}%)</td><td style="text-align:right">+${escapeHtml(currencySymbol)}${summary.taxAmount.toLocaleString()}</td></tr>` : ''}
+          <tr class="grand"><td>GRAND CLIENT QUOTE</td><td style="text-align:right">${escapeHtml(currencySymbol)}${summary.grandTotal.toLocaleString()}</td></tr>
+          ${summary.costPerSqFt > 0 ? `<tr><td>Unit Rate Benchmark</td><td style="text-align:right">${escapeHtml(currencySymbol)}${summary.costPerSqFt.toLocaleString()}/sq.ft</td></tr>` : ''}
+        </tbody>
+      </table>
+      <h2>2. Payment Milestone Schedule</h2>
+      <table>
+        <thead><tr><th>#</th><th>Milestone Stage</th><th>Release Condition</th><th>%</th><th>Payable</th></tr></thead>
+        <tbody>${milestoneRows}</tbody>
+      </table>
       ${
         steelDetails.length > 0
-          ? `<h2>2. Reinforcement Schedule (BBS)</h2>
+          ? `<h2>3. Reinforcement Schedule (BBS)</h2>
              <table><thead><tr><th>Mark</th><th>Element</th><th>Dia</th><th>Spacing</th><th>Shape</th><th>Weight</th></tr></thead>
              <tbody>${steelRows}</tbody></table>`
           : ''
       }
       ${
         procRows
-          ? `<h2>3. Material Procurement Schedule (${escapeHtml(procurement?.concreteGrade)})</h2>
+          ? `<h2>4. Material Procurement Schedule (${escapeHtml(procurement?.concreteGrade)})</h2>
              <table><thead><tr><th>Material</th><th>Net Qty</th><th>Waste</th><th>Order Qty</th></tr></thead>
              <tbody>${procRows}</tbody></table>`
           : ''
       }
       ${
         errors.length > 0
-          ? `<h2>4. Design & Geometric Audit Findings (${errors.length})</h2><ul>${errRows}</ul>`
-          : '<h2>4. Design & Geometric Audit</h2><p>No geometric or code anomalies flagged.</p>'
+          ? `<h2>5. Design & Geometric Audit Findings (${errors.length})</h2><ul>${errRows}</ul>`
+          : '<h2>5. Design & Geometric Audit</h2><p>No geometric or code anomalies flagged.</p>'
       }
+      ${commercial?.paymentTerms ? `<p style="font-size:11px; color:#475569; margin-top:16px;"><strong>Terms & Validity:</strong> ${escapeHtml(commercial.paymentTerms)}</p>` : ''}
+      <div class="sig-row">
+        <div class="sig-box"><strong>Authorized Signatory</strong><br/>${escapeHtml(firmName)}</div>
+        <div class="sig-box"><strong>Client Acceptance</strong><br/>${escapeHtml(commercial?.clientName || 'Client Representative')}</div>
+      </div>
       <script>window.onload = () => { window.print(); };</script>
     </body>
   </html>`);

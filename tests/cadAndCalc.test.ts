@@ -12,6 +12,7 @@ import {
   generateFullTakeoff,
   parseStructuralSchedulesFromTexts,
 } from '../services/calculationEngine';
+import { buildProjectWorkbook } from '../services/exporter';
 import { canCreateNewProject, getDefaultSubscription } from '../services/billing';
 import { DEFAULT_RATE_CARDS } from '../constants';
 import { ExtractedGeometry, ProjectRevision } from '../types';
@@ -576,5 +577,58 @@ describe('DXF Parser & Deterministic Calculation Engine', () => {
     expect(summary.effectiveAreaSqM).toBe(200);
     expect(summary.costPerSqM).toBeCloseTo(6962, 1);
     expect(summary.costPerSqFt).toBeCloseTo(646.79, 1);
+  });
+
+  it('generates white-label Excel quotation workbook with commercial markup and milestone sheets', async () => {
+    const boq = [
+      {
+        id: 'b1',
+        category: 'Concrete',
+        description: 'M25 RCC',
+        quantity: 50,
+        unit: 'm³',
+        rate: 8000,
+        total: 400000,
+        confidence: 95,
+        reasoning: 'Measured',
+        dataSource: 'measured' as const,
+      },
+    ];
+    const commercial = {
+      overheadPct: 5,
+      profitPct: 10,
+      contingencyPct: 0,
+      taxPct: 18,
+      firmName: 'Apex Civil Builders',
+      firmGstin: '27AAACA1234A1Z5',
+      clientName: 'Skyline Developers',
+    };
+    const summary = computeCommercialSummary(boq, commercial);
+    const prj = {
+      id: 'p_exp',
+      name: 'Skyline Tower',
+      location: 'Mumbai',
+      buildingType: 'Residential',
+      floors: 4,
+      budget: 1000000,
+      timeline: '12 Months',
+      status: 'Analyzed' as const,
+      createdAt: new Date(),
+      isDemoData: false,
+    };
+
+    const wb = buildProjectWorkbook(prj, boq, [], [], '₹', undefined, commercial, summary);
+    const sheetNames = wb.worksheets.map((s) => s.name);
+    expect(sheetNames).toContain('Executive Summary');
+    expect(sheetNames).toContain('BOQ Takeoff');
+    expect(sheetNames).toContain('Payment Milestones');
+
+    const boqSheet = wb.getWorksheet('BOQ Takeoff')!;
+    const grandCell = boqSheet.getCell(`F${boqSheet.rowCount}`);
+    expect((grandCell.value as { formula?: string; result?: number }).formula).toContain('+');
+    expect((grandCell.value as { formula?: string; result?: number }).result).toBe(summary.grandTotal);
+
+    const buf = await wb.xlsx.writeBuffer();
+    expect(buf.byteLength).toBeGreaterThan(2000);
   });
 });

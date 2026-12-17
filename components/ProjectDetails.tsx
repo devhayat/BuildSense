@@ -1014,9 +1014,27 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
 
     try {
       if (format === 'xlsx') {
-        await exportProjectExcel(project, boqData, steelDetails, errorsList, currencySymbol, procurementSchedule);
+        await exportProjectExcel(
+          project,
+          boqData,
+          steelDetails,
+          errorsList,
+          currencySymbol,
+          procurementSchedule,
+          commercialConfig,
+          commercialSummary,
+        );
       } else if (format === 'pdf') {
-        printProjectPDFReport(project, boqData, steelDetails, errorsList, currencySymbol, procurementSchedule);
+        printProjectPDFReport(
+          project,
+          boqData,
+          steelDetails,
+          errorsList,
+          currencySymbol,
+          procurementSchedule,
+          commercialConfig,
+          commercialSummary,
+        );
       } else if (format === 'csv') {
         exportProjectCSV(project, boqData, columns);
       } else if (format === 'json') {
