@@ -6,6 +6,7 @@ import {
   calculateMaterialProcurement,
   classifyPolygon,
   addManualTraceToGeometry,
+  computeCommercialSummary,
   diffRevisions,
   extractWallsFromLines,
   generateFullTakeoff,
@@ -525,5 +526,55 @@ describe('DXF Parser & Deterministic Calculation Engine', () => {
     expect(diff.visualDiff!.modifiedPolygonIds).toEqual(['s_resize_v2']);
     expect(diff.visualDiff!.addedPolygonIds).toEqual(['c_new']);
     expect(diff.visualDiff!.removedPolygons.map((p) => p.id)).toEqual(['c_del']);
+  });
+
+  it('computes commercial markups, GST, and per-sqft tender benchmarks deterministically', () => {
+    const boq = [
+      {
+        id: 'b1',
+        category: 'Concrete',
+        description: 'M25 RCC',
+        quantity: 100,
+        unit: 'm³',
+        rate: 8000,
+        total: 800000,
+        confidence: 95,
+        reasoning: 'Measured',
+        dataSource: 'measured' as const,
+      },
+      {
+        id: 'b2',
+        category: 'Flooring',
+        description: 'Vitrified tiles',
+        quantity: 200,
+        unit: 'm²',
+        rate: 1000,
+        total: 200000,
+        confidence: 95,
+        reasoning: 'Measured',
+        dataSource: 'measured' as const,
+      },
+    ];
+
+    // Direct = 1,000,000; +5% OH (50k) +10% Profit (100k) +3% Cont (30k) = 1,180,000 Pre-Tax
+    // +18% GST on 1,180,000 = 212,400 -> Grand Total = 1,392,400
+    const summary = computeCommercialSummary(boq, {
+      overheadPct: 5,
+      profitPct: 10,
+      contingencyPct: 3,
+      taxPct: 18,
+    });
+
+    expect(summary.directSubTotal).toBe(1000000);
+    expect(summary.overheadAmount).toBe(50000);
+    expect(summary.profitAmount).toBe(100000);
+    expect(summary.contingencyAmount).toBe(30000);
+    expect(summary.preTaxTotal).toBe(1180000);
+    expect(summary.taxAmount).toBe(212400);
+    expect(summary.grandTotal).toBe(1392400);
+    expect(summary.areaSource).toBe('boq-flooring');
+    expect(summary.effectiveAreaSqM).toBe(200);
+    expect(summary.costPerSqM).toBeCloseTo(6962, 1);
+    expect(summary.costPerSqFt).toBeCloseTo(646.79, 1);
   });
 });

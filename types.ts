@@ -382,6 +382,46 @@ export interface BillingSubscription {
   checkoutSessionId?: string;
 }
 
+export interface PaymentMilestone {
+  id: string;
+  label: string;
+  percent: number;
+  stageNote?: string;
+}
+
+export interface CommercialConfig {
+  overheadPct: number;
+  profitPct: number;
+  contingencyPct: number;
+  taxPct: number;
+  builtUpAreaSqM?: number;
+  clientName?: string;
+  firmName?: string;
+  firmGstin?: string;
+  firmAddress?: string;
+  paymentTerms?: string;
+  milestones?: PaymentMilestone[];
+}
+
+export interface CommercialSummary {
+  directSubTotal: number;
+  overheadPct: number;
+  overheadAmount: number;
+  profitPct: number;
+  profitAmount: number;
+  contingencyPct: number;
+  contingencyAmount: number;
+  preTaxTotal: number;
+  taxPct: number;
+  taxAmount: number;
+  grandTotal: number;
+  effectiveAreaSqM: number;
+  effectiveAreaSqFt: number;
+  areaSource: 'manual' | 'cad-slab' | 'boq-flooring' | 'unavailable';
+  costPerSqM: number;
+  costPerSqFt: number;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -398,6 +438,7 @@ export interface Project {
   budget: number;
   currencySymbol?: string;
   rateCardId?: string;
+  commercial?: CommercialConfig;
   timeline: string;
   status: 'Draft' | 'Analyzing' | 'Analyzed' | 'Confirmed' | 'Error';
   createdAt: Date;

@@ -34,6 +34,9 @@ import {
   ProcurementMaterialItem,
   RebarDiameterSummary,
   LaborEstimateItem,
+  CommercialConfig,
+  CommercialSummary,
+  PaymentMilestone,
 } from '../types';
 import { DEFAULT_RATE_CARDS } from '../constants';
 
@@ -2197,6 +2200,114 @@ export function diffRevisions(fromRev: ProjectRevision, toRev: ProjectRevision):
       unchangedPolygonIds,
       removedPolygons,
     },
+  };
+}
+
+// ============================================================
+// COMMERCIAL QUOTATION, MARKUPS, GST & UNIT-AREA BENCHMARK
+// ============================================================
+
+export const SQM_TO_SQFT = 10.7639104;
+
+export const DEFAULT_PAYMENT_MILESTONES: PaymentMilestone[] = [
+  { id: 'ms_1', label: 'Mobilization & Site Setup Advance', percent: 15, stageNote: 'On contract signing' },
+  { id: 'ms_2', label: 'Substructure & Plinth Completion', percent: 20, stageNote: 'Post footing & plinth beam pour' },
+  { id: 'ms_3', label: 'Superstructure RCC Frame & Slabs', percent: 30, stageNote: 'Pro-rata per floor slab cast' },
+  { id: 'ms_4', label: 'Brickwork, Plaster & MEP Rough-In', percent: 20, stageNote: 'Post internal/external plastering' },
+  { id: 'ms_5', label: 'Flooring, Finishing & Final Handover', percent: 15, stageNote: 'Upon snag clearance' },
+];
+
+export const DEFAULT_COMMERCIAL_CONFIG: CommercialConfig = {
+  overheadPct: 0,
+  profitPct: 0,
+  contingencyPct: 0,
+  taxPct: 0,
+};
+
+export const STANDARD_CONTRACTOR_COMMERCIAL: CommercialConfig = {
+  overheadPct: 5,
+  profitPct: 10,
+  contingencyPct: 3,
+  taxPct: 18,
+};
+
+/**
+ * Compute deterministic client tender quotation totals from direct BOQ cost,
+ * contractor overhead, profit margin, contingency, GST/VAT tax, and built-up area.
+ */
+export function computeCommercialSummary(
+  boq: BOQItem[],
+  commercial?: Partial<CommercialConfig>,
+  geometry?: ExtractedGeometry,
+  floors = 1,
+): CommercialSummary {
+  const clampPct = (val: number | undefined) =>
+    typeof val === 'number' && isFinite(val) && val >= 0 ? Math.min(val, 100) : 0;
+
+  const overheadPct = clampPct(commercial?.overheadPct);
+  const profitPct = clampPct(commercial?.profitPct);
+  const contingencyPct = clampPct(commercial?.contingencyPct);
+  const taxPct = clampPct(commercial?.taxPct);
+
+  const directSubTotal = round(
+    boq.reduce((sum, item) => sum + (Number.isFinite(item.total) ? item.total : 0), 0),
+    2,
+  );
+
+  const overheadAmount = round(directSubTotal * (overheadPct / 100), 2);
+  const profitAmount = round(directSubTotal * (profitPct / 100), 2);
+  const contingencyAmount = round(directSubTotal * (contingencyPct / 100), 2);
+  const preTaxTotal = round(directSubTotal + overheadAmount + profitAmount + contingencyAmount, 2);
+  const taxAmount = round(preTaxTotal * (taxPct / 100), 2);
+  const grandTotal = round(preTaxTotal + taxAmount, 2);
+
+  let effectiveAreaSqM = 0;
+  let areaSource: CommercialSummary['areaSource'] = 'unavailable';
+
+  if (typeof commercial?.builtUpAreaSqM === 'number' && isFinite(commercial.builtUpAreaSqM) && commercial.builtUpAreaSqM > 0) {
+    effectiveAreaSqM = round(commercial.builtUpAreaSqM, 2);
+    areaSource = 'manual';
+  } else if (geometry && geometry.polygons.length > 0) {
+    const scale = geometry.scaleToMeters || 1;
+    const slabAreaPerFloor = geometry.polygons.reduce((sum, poly) => {
+      const info = classifyPolygon(poly, scale, { texts: geometry.texts });
+      return info.type === 'slab' ? sum + poly.area * scale * scale : sum;
+    }, 0);
+    if (slabAreaPerFloor > 0) {
+      effectiveAreaSqM = round(slabAreaPerFloor * Math.max(1, floors), 2);
+      areaSource = 'cad-slab';
+    }
+  }
+
+  if (effectiveAreaSqM <= 0) {
+    const flooring = boq.find((b) => b.category.toLowerCase() === 'flooring' && b.quantity > 0);
+    if (flooring) {
+      effectiveAreaSqM = round(flooring.quantity, 2);
+      areaSource = 'boq-flooring';
+    }
+  }
+
+  const effectiveAreaSqFt = effectiveAreaSqM > 0 ? round(effectiveAreaSqM * SQM_TO_SQFT, 1) : 0;
+  const costPerSqM = effectiveAreaSqM > 0 ? round(grandTotal / effectiveAreaSqM, 2) : 0;
+  const costPerSqFt = effectiveAreaSqFt > 0 ? round(grandTotal / effectiveAreaSqFt, 2) : 0;
+
+  return {
+    directSubTotal,
+    overheadPct,
+    overheadAmount,
+    profitPct,
+    profitAmount,
+    contingencyPct,
+    contingencyAmount,
+    preTaxTotal,
+    taxPct,
+    taxAmount,
+    grandTotal,
+    effectiveAreaSqM,
+    effectiveAreaSqFt,
+    areaSource,
+    costPerSqM,
+    costPerSqFt,
   };
 }
 
