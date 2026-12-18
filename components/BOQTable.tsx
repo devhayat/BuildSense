@@ -1,3 +1,7 @@
+/**
+ * Interactive Bill of Quantities (BOQ) breakdown with commercial markup,
+ * tax calculation, and custom trade line-item support.
+ */
 import React, { useState } from 'react';
 import { BOQItem, CommercialConfig, CommercialSummary } from '../types';
 import { HelpCircle, ChevronRight, AlertTriangle, Ruler, Eye, Plus, Trash2, Calculator } from 'lucide-react';

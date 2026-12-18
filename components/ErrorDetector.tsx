@@ -1,3 +1,6 @@
+/**
+ * Displays deterministic structural, geometric, and CAD rule-validation findings.
+ */
 import React from 'react';
 import { DesignError } from '../types';
 import { ShieldAlert, AlertCircle, CheckCircle2, ShieldCheck } from 'lucide-react';
@@ -7,6 +10,7 @@ interface ErrorDetectorProps {
 }
 
 export const ErrorDetector: React.FC<ErrorDetectorProps> = ({ errors }) => {
+  // Highlight critical structural/dimensional mismatches separately in the summary badge.
   const criticalCount = errors.filter((e) => e.severity === 'Critical').length;
 
   return (
