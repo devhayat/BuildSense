@@ -10,6 +10,7 @@ import {
   BOQItem,
   CommercialConfig,
   CommercialSummary,
+  ConstructionScheduleSummary,
   DesignError,
   ProcurementSchedule,
   Project,
@@ -37,6 +38,7 @@ export function buildProjectWorkbook(
   procurement?: ProcurementSchedule,
   commercial?: CommercialConfig,
   commercialSummary?: CommercialSummary,
+  schedule?: ConstructionScheduleSummary,
 ): ExcelJS.Workbook {
   const wb = new ExcelJS.Workbook();
   const firmLabel = commercial?.firmName?.trim() || 'BuildSense AI';
@@ -337,6 +339,63 @@ export function buildProjectWorkbook(
     }
   }
 
+  // Sheet 8: Construction Schedule & Monthly Cashflow S-Curve
+  if (schedule && schedule.phases.length > 0) {
+    const schSheet = wb.addWorksheet('Schedule & Cashflow');
+    schSheet.columns = [
+      { header: 'Phase / Period', key: 'label', width: 36 },
+      { header: 'Active Trades / Fronts', key: 'trades', width: 42 },
+      { header: 'Start / Man-Days', key: 'colC', width: 18 },
+      { header: 'End / Work Value', key: 'colD', width: 20 },
+      { header: 'Duration / Cumulative', key: 'colE', width: 22 },
+      { header: 'Phase Value / Share %', key: 'colF', width: 20 },
+    ];
+    schSheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    schSheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+
+    schedule.phases.forEach((p) => {
+      const r = schSheet.addRow({
+        label: p.name,
+        trades: p.categories.join(', '),
+        colC: `Wk ${p.startWeek} (${p.manDays} MD)`,
+        colD: `Wk ${p.endWeek}`,
+        colE: `${p.durationWeeks} weeks (${p.assignedWorkers} crew)`,
+        colF: p.phaseCost,
+      });
+      r.getCell('F').numFmt = '#,##0.00';
+    });
+
+    schSheet.addRow({});
+    const cfHdr = schSheet.addRow({
+      label: 'MONTHLY CASHFLOW S-CURVE',
+      trades: 'Active Phases',
+      colC: 'Progress %',
+      colD: `Monthly Work (${currencySymbol})`,
+      colE: `Cumulative (${currencySymbol})`,
+      colF: 'Share %',
+    });
+    cfHdr.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    cfHdr.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF312E81' } };
+
+    const firstCfRow = cfHdr.number + 1;
+    schedule.monthlyCashflow.forEach((m, idx) => {
+      const rowNum = firstCfRow + idx;
+      const r = schSheet.addRow({
+        label: m.monthLabel,
+        trades: m.activePhases.join(' + '),
+        colC: m.cumulativePercent,
+        colD: m.plannedWorkCost,
+        colE: { formula: `SUM($D$${firstCfRow}:D${rowNum})`, result: m.cumulativeCost },
+        colF:
+          schedule.totalScheduledCost > 0
+            ? Math.round((m.plannedWorkCost / schedule.totalScheduledCost) * 1000) / 10
+            : 0,
+      });
+      r.getCell('D').numFmt = '#,##0.00';
+      r.getCell('E').numFmt = '#,##0.00';
+    });
+  }
+
   return wb;
 }
 
@@ -349,6 +408,7 @@ export async function exportProjectExcel(
   procurement?: ProcurementSchedule,
   commercial?: CommercialConfig,
   commercialSummary?: CommercialSummary,
+  schedule?: ConstructionScheduleSummary,
 ): Promise<void> {
   const wb = buildProjectWorkbook(
     project,
@@ -359,6 +419,7 @@ export async function exportProjectExcel(
     procurement,
     commercial,
     commercialSummary,
+    schedule,
   );
   const buffer = await wb.xlsx.writeBuffer();
   const blob = new Blob([buffer], {
@@ -424,6 +485,7 @@ export function printProjectPDFReport(
   procurement?: ProcurementSchedule,
   commercial?: CommercialConfig,
   commercialSummary?: CommercialSummary,
+  schedule?: ConstructionScheduleSummary,
 ): void {
   const win = window.open('', '_blank', 'width=1024,height=768');
   if (!win) {
@@ -505,6 +567,30 @@ export function printProjectPDFReport(
     )
     .join('');
 
+  const schedulePhaseRows = (schedule?.phases || [])
+    .map(
+      (p) => `
+      <tr>
+        <td><strong>${escapeHtml(p.name)}</strong><br/><small style="color:#475569">${escapeHtml(p.categories.join(', '))}</small></td>
+        <td style="text-align:center">Wk ${p.startWeek} – Wk ${p.endWeek} (${p.durationWeeks}w)</td>
+        <td style="text-align:center">${p.manDays} MD (${p.assignedWorkers} crew)</td>
+        <td style="text-align:right"><strong>${escapeHtml(currencySymbol)}${Math.round(p.phaseCost).toLocaleString()}</strong> (${p.costSharePct}%)</td>
+      </tr>`,
+    )
+    .join('');
+
+  const scheduleMonthRows = (schedule?.monthlyCashflow || [])
+    .map(
+      (m) => `
+      <tr>
+        <td><strong>${escapeHtml(m.monthLabel)}</strong></td>
+        <td style="text-align:right">${escapeHtml(currencySymbol)}${Math.round(m.plannedWorkCost).toLocaleString()}</td>
+        <td style="text-align:right"><strong>${escapeHtml(currencySymbol)}${Math.round(m.cumulativeCost).toLocaleString()}</strong></td>
+        <td style="text-align:center">${m.cumulativePercent}%</td>
+      </tr>`,
+    )
+    .join('');
+
   win.document.write(`<!DOCTYPE html>
   <html>
     <head>
@@ -579,9 +665,18 @@ export function printProjectPDFReport(
           : ''
       }
       ${
+        schedule && schedulePhaseRows
+          ? `<h2>5. Execution Timeline & Monthly Cashflow (${schedule.totalMonths} Months / ${schedule.totalWeeks} Weeks)</h2>
+             <table><thead><tr><th>Construction Phase</th><th>Schedule Window</th><th>Labor Crew</th><th>Phase Value</th></tr></thead>
+             <tbody>${schedulePhaseRows}</tbody></table>
+             <table><thead><tr><th>Period</th><th>Monthly Drawdown</th><th>Cumulative S-Curve</th><th>Cumulative %</th></tr></thead>
+             <tbody>${scheduleMonthRows}</tbody></table>`
+          : ''
+      }
+      ${
         errors.length > 0
-          ? `<h2>5. Design & Geometric Audit Findings (${errors.length})</h2><ul>${errRows}</ul>`
-          : '<h2>5. Design & Geometric Audit</h2><p>No geometric or code anomalies flagged.</p>'
+          ? `<h2>${schedule && schedulePhaseRows ? '6' : '5'}. Design & Geometric Audit Findings (${errors.length})</h2><ul>${errRows}</ul>`
+          : `<h2>${schedule && schedulePhaseRows ? '6' : '5'}. Design & Geometric Audit</h2><p>No geometric or code anomalies flagged.</p>`
       }
       ${commercial?.paymentTerms ? `<p style="font-size:11px; color:#475569; margin-top:16px;"><strong>Terms & Validity:</strong> ${escapeHtml(commercial.paymentTerms)}</p>` : ''}
       <div class="sig-row">

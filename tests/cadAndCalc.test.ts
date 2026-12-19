@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
+import ExcelJS from 'exceljs';
 import { parseDXF, parseDimensionValue } from '../services/dxfParser';
 import { buildSampleResidentialDXF } from '../services/sampleDxf';
 import {
   applyWhatIfPatch,
+  buildVendorRFQText,
+  calculateConstructionSchedule,
   calculateMaterialProcurement,
   classifyPolygon,
+  computeVendorComparison,
   addManualTraceToGeometry,
   computeCommercialSummary,
   diffRevisions,
@@ -12,6 +16,13 @@ import {
   generateFullTakeoff,
   parseStructuralSchedulesFromTexts,
 } from '../services/calculationEngine';
+import {
+  buildImportedBOQPreview,
+  convertPreviewRowsToBOQItems,
+  detectBOQColumns,
+  parseCSVTextToGrid,
+  parseSpreadsheetBufferToSheets,
+} from '../services/boqImporter';
 import { buildProjectWorkbook } from '../services/exporter';
 import { canCreateNewProject, getDefaultSubscription } from '../services/billing';
 import { DEFAULT_RATE_CARDS } from '../constants';
@@ -630,5 +641,177 @@ describe('DXF Parser & Deterministic Calculation Engine', () => {
 
     const buf = await wb.xlsx.writeBuffer();
     expect(buf.byteLength).toBeGreaterThan(2000);
+  });
+
+  it('imports client CSV/Excel BOQs, skips summary rows, converts MT-to-kg units, and prices blank rates', async () => {
+    const csvText = [
+      'Tender Sheet: Skyline Residency',
+      'Sl,Particulars / Description,Quantity,Unit,Rate',
+      '1,"Providing & placing M25 concrete, pumped",60,cum,',
+      '2,Supplying and bending Fe500D TMT reinforcement steel,5000,kg,',
+      '3,Electrical wiring & fixtures (client rate),100,sqm,250',
+      ',Sub-Total Amount,,,500000',
+    ].join('\n');
+
+    const sheet = parseCSVTextToGrid(csvText);
+    const colMap = detectBOQColumns(sheet.rows);
+    expect(colMap.headerRowIndex).toBe(1);
+
+    const preview = buildImportedBOQPreview({
+      rows: sheet.rows,
+      colMap,
+      rateCard: DEFAULT_RATE_CARDS[0],
+      rateMode: 'fill-missing',
+    });
+
+    // Summary row ("Sub-Total Amount") skipped automatically
+    expect(preview.length).toBe(3);
+    expect(preview[0].matchedCategory).toBe('Concrete');
+    expect(preview[0].finalRate).toBe(DEFAULT_RATE_CARDS[0].rates.Concrete.rate);
+
+    // Fe500D rate card is ₹68,000/MT -> unit conversion gives ₹68/kg automatically
+    expect(preview[1].matchedCategory).toBe('Steel');
+    expect(preview[1].unit).toBe('kg');
+    expect(preview[1].finalRate).toBe(68);
+    expect(preview[1].total).toBe(340000);
+
+    // Client-supplied rate preserved in fill-missing mode
+    expect(preview[2].matchedCategory).toBe('Electrical');
+    expect(preview[2].finalRate).toBe(250);
+
+    const boqItems = convertPreviewRowsToBOQItems(preview, 'Client_BOQ.csv');
+    expect(boqItems.length).toBe(3);
+    expect(boqItems.every((i) => i.dataSource === 'manual')).toBe(true);
+
+    // Also verify real ExcelJS .xlsx buffer round-trip parsing
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Client Tender');
+    ws.addRow(['Item', 'Scope Description', 'Qty', 'UOM', 'Rate']);
+    ws.addRow(['1', '230mm brickwork in CM 1:6', 120, 'sqm', { formula: '1000+350', result: 1350 }]);
+    const xlsxBuf = (await wb.xlsx.writeBuffer()) as ArrayBuffer;
+    const parsedSheets = await parseSpreadsheetBufferToSheets(xlsxBuf, 'tender.xlsx');
+    expect(parsedSheets.length).toBe(1);
+    const xlsxColMap = detectBOQColumns(parsedSheets[0].rows);
+    const xlsxPreview = buildImportedBOQPreview({
+      rows: parsedSheets[0].rows,
+      colMap: xlsxColMap,
+      rateCard: DEFAULT_RATE_CARDS[0],
+      rateMode: 'fill-missing',
+    });
+    expect(xlsxPreview[0].matchedCategory).toBe('Brickwork');
+    expect(xlsxPreview[0].finalRate).toBe(1350);
+    expect(xlsxPreview[0].total).toBe(162000);
+  });
+
+  it('computes deterministic construction Gantt phases, monthly S-curve, and Excel Schedule sheet', async () => {
+    const dxfContent = buildSampleResidentialDXF();
+    const geometry = parseDXF(dxfContent);
+    const takeoff = generateFullTakeoff(geometry, {
+      buildingType: 'Residential',
+      floors: 4,
+      floorHeight: 3.0,
+      rateCard: DEFAULT_RATE_CARDS[0],
+    });
+    const proc = calculateMaterialProcurement({
+      boq: takeoff.boq,
+      steelDetails: takeoff.steelDetails,
+      concreteGrade: 'M25',
+      masonryType: 'clay-brick',
+    });
+    const commercial = { overheadPct: 5, profitPct: 10, contingencyPct: 3, taxPct: 18 };
+    const summary = computeCommercialSummary(takeoff.boq, commercial, geometry, 4);
+
+    const stdSchedule = calculateConstructionSchedule({
+      boq: takeoff.boq,
+      procurement: proc,
+      floors: 4,
+      commercialSummary: summary,
+      config: { crewSize: 12, workDaysPerMonth: 26, startMonthIso: '2027-01' },
+    });
+
+    expect(stdSchedule.phases.length).toBe(4);
+    expect(stdSchedule.monthlyCashflow.length).toBe(stdSchedule.totalMonths);
+    expect(stdSchedule.monthlyCashflow[0].monthLabel).toBe('Jan 2027');
+
+    // Final cumulative monthly cost must reconcile cleanly to Grand Total (zero rounding drift)
+    const lastMonth = stdSchedule.monthlyCashflow[stdSchedule.monthlyCashflow.length - 1];
+    expect(lastMonth.cumulativeCost).toBeCloseTo(summary.grandTotal, 1);
+    expect(lastMonth.cumulativePercent).toBeCloseTo(100, 1);
+
+    // Doubling crew size reduces or preserves total weeks
+    const fastSchedule = calculateConstructionSchedule({
+      boq: takeoff.boq,
+      procurement: proc,
+      floors: 4,
+      commercialSummary: summary,
+      config: { crewSize: 28, workDaysPerMonth: 26 },
+    });
+    expect(fastSchedule.totalWeeks).toBeLessThanOrEqual(stdSchedule.totalWeeks);
+
+    const prj = {
+      id: 'p_sch',
+      name: 'Schedule Project',
+      location: 'Pune',
+      buildingType: 'Residential',
+      floors: 4,
+      budget: 10000000,
+      timeline: '6 Months',
+      status: 'Analyzed' as const,
+      createdAt: new Date(),
+      isDemoData: false,
+    };
+    const wb = buildProjectWorkbook(prj, takeoff.boq, takeoff.steelDetails, [], '₹', proc, commercial, summary, stdSchedule);
+    expect(wb.worksheets.some((s) => s.name === 'Schedule & Cashflow')).toBe(true);
+  });
+
+  it('builds batch-scaled Vendor RFQ text and compares multi-supplier quotes', () => {
+    const geometry = parseDXF(buildSampleResidentialDXF());
+    const takeoff = generateFullTakeoff(geometry, {
+      buildingType: 'Residential',
+      floors: 4,
+      floorHeight: 3.0,
+      rateCard: DEFAULT_RATE_CARDS[0],
+    });
+    const proc = calculateMaterialProcurement({
+      boq: takeoff.boq,
+      steelDetails: takeoff.steelDetails,
+      concreteGrade: 'M25',
+      masonryType: 'clay-brick',
+    });
+
+    const rfqHalf = buildVendorRFQText({
+      projectName: 'Horizon Plaza',
+      location: 'Bengaluru',
+      procurement: proc,
+      buyerFirm: 'BuildRight Infra',
+      batchFactor: 0.5,
+      deliveryWindow: '7 Days',
+    });
+    expect(rfqHalf).toContain('BuildRight Infra');
+    expect(rfqHalf).toContain('50% Initial Mobilization Lot');
+    expect(rfqHalf).toContain('Fe500D');
+
+    const cementOrder = proc.materials.find((m) => m.id === 'mat_cement')!.orderQuantity;
+    const sandOrder = proc.materials.find((m) => m.id === 'mat_sand')!.orderQuantity;
+
+    const comp = computeVendorComparison(proc, [
+      {
+        id: 'v1',
+        supplierName: 'Dealer A',
+        rates: { mat_cement: 410, mat_sand: 1800 },
+      },
+      {
+        id: 'v2',
+        supplierName: 'Dealer B',
+        rates: { mat_cement: 390, mat_sand: 1950 },
+      },
+    ]);
+
+    const cementLine = comp.lines.find((l) => l.item.id === 'mat_cement')!;
+    const sandLine = comp.lines.find((l) => l.item.id === 'mat_sand')!;
+    expect(cementLine.bestSupplierId).toBe('v2');
+    expect(sandLine.bestSupplierId).toBe('v1');
+    expect(comp.optimalSplitTotal).toBeCloseTo(cementOrder * 390 + sandOrder * 1800, 1);
+    expect(comp.savingsVsHighest).toBeGreaterThan(0);
   });
 });
