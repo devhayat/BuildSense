@@ -37,6 +37,11 @@ import {
   CommercialConfig,
   CommercialSummary,
   PaymentMilestone,
+  ExecutionScheduleConfig,
+  ConstructionPhaseSchedule,
+  ScheduleMonthPoint,
+  ConstructionScheduleSummary,
+  VendorSupplierQuote,
 } from '../types';
 import { DEFAULT_RATE_CARDS } from '../constants';
 
@@ -2504,4 +2509,479 @@ export function addManualTraceToGeometry(
   }
 
   return base;
+}
+
+// ============================================================
+// CONSTRUCTION SCHEDULE, GANTT & MONTHLY CASHFLOW S-CURVE
+// ============================================================
+
+export const DEFAULT_EXECUTION_SCHEDULE_CONFIG: ExecutionScheduleConfig = {
+  crewSize: 12,
+  workDaysPerMonth: 26,
+};
+
+interface PhaseDefinition {
+  id: string;
+  name: string;
+  color: string;
+  workerShare: number;
+  matchesCategory: (catLower: string) => boolean;
+}
+
+const EXECUTION_PHASE_DEFS: PhaseDefinition[] = [
+  {
+    id: 'phase_substructure',
+    name: 'Excavation, PCC & Substructure',
+    color: '#f59e0b',
+    workerShare: 0.7,
+    matchesCategory: (c) =>
+      c.includes('excavat') || c.includes('earth') || c === 'pcc' || c.includes('footing') || c.includes('substructure'),
+  },
+  {
+    id: 'phase_rcc',
+    name: 'RCC Superstructure, Formwork & Steel',
+    color: '#4f46e5',
+    workerShare: 1.0,
+    matchesCategory: (c) =>
+      c.includes('concrete') || c.includes('rcc') || c.includes('formwork') || c.includes('shutter') || c.includes('steel') || c.includes('rebar'),
+  },
+  {
+    id: 'phase_masonry',
+    name: 'Masonry, Plaster & Waterproofing',
+    color: '#10b981',
+    workerShare: 0.85,
+    matchesCategory: (c) =>
+      c.includes('brick') || c.includes('aac') || c.includes('masonry') || c.includes('plaster') || c.includes('waterproof') || c.includes('door') || c.includes('window'),
+  },
+  {
+    id: 'phase_finishing',
+    name: 'Flooring, MEP & Finishing Handover',
+    color: '#06b6d4',
+    workerShare: 0.75,
+    matchesCategory: () => true,
+  },
+];
+
+function formatMonthLabel(monthIndex: number, startMonthIso?: string): string {
+  if (startMonthIso && /^\d{4}-\d{2}$/.test(startMonthIso.trim())) {
+    const [yrStr, moStr] = startMonthIso.trim().split('-');
+    const year = parseInt(yrStr, 10);
+    const month = parseInt(moStr, 10) - 1;
+    if (Number.isFinite(year) && Number.isFinite(month) && month >= 0 && month <= 11) {
+      const dt = new Date(year, month + monthIndex, 1);
+      return dt.toLocaleString('en-US', { month: 'short', year: 'numeric' });
+    }
+  }
+  return `Month ${monthIndex + 1}`;
+}
+
+/**
+ * Compute deterministic phase Gantt bars and monthly cashflow S-curve from BOQ,
+ * procurement CPWD man-days, floor count, and commercial tender totals.
+ */
+export function calculateConstructionSchedule(params: {
+  boq: BOQItem[];
+  procurement: ProcurementSchedule;
+  floors: number;
+  commercialSummary?: CommercialSummary;
+  config?: Partial<ExecutionScheduleConfig>;
+}): ConstructionScheduleSummary {
+  const { boq, procurement, floors, commercialSummary, config } = params;
+  const crewSize = Math.max(
+    2,
+    Math.min(200, Math.round(config?.crewSize ?? DEFAULT_EXECUTION_SCHEDULE_CONFIG.crewSize)),
+  );
+  const workDaysPerMonth = Math.max(
+    15,
+    Math.min(30, Math.round(config?.workDaysPerMonth ?? DEFAULT_EXECUTION_SCHEDULE_CONFIG.workDaysPerMonth)),
+  );
+  const effectiveFloors = Math.max(1, floors || 1);
+
+  const directTotal = boq.reduce((sum, i) => sum + (Number.isFinite(i.total) ? i.total : 0), 0);
+  const targetTotal =
+    commercialSummary && commercialSummary.grandTotal > 0 ? commercialSummary.grandTotal : directTotal;
+  const commercialFactor = directTotal > 0 ? targetTotal / directTotal : 1;
+
+  // Bucket BOQ items sequentially into the 4 construction phases
+  const bucketItems: Record<string, BOQItem[]> = {
+    phase_substructure: [],
+    phase_rcc: [],
+    phase_masonry: [],
+    phase_finishing: [],
+  };
+
+  for (const item of boq) {
+    const catLower = item.category.toLowerCase();
+    const matched = EXECUTION_PHASE_DEFS.find((p) => p.matchesCategory(catLower)) || EXECUTION_PHASE_DEFS[3];
+    bucketItems[matched.id].push(item);
+  }
+
+  // Distribute CPWD man-days across phases cleanly
+  const rccTradeManDays = procurement.labor
+    .filter((l) => /concrete|shutter|steel|bar/i.test(l.trade))
+    .reduce((s, l) => s + l.manDays, 0);
+  const masonryTradeManDays = procurement.labor
+    .filter((l) => /masonry|plaster/i.test(l.trade))
+    .reduce((s, l) => s + l.manDays, 0);
+  const finishingTradeManDays = procurement.labor
+    .filter((l) => /tile|floor/i.test(l.trade))
+    .reduce((s, l) => s + l.manDays, 0);
+
+  const phaseRows: {
+    def: PhaseDefinition;
+    categories: string[];
+    directCost: number;
+    manDays: number;
+  }[] = [];
+
+  for (const def of EXECUTION_PHASE_DEFS) {
+    const items = bucketItems[def.id];
+    if (items.length === 0) continue;
+
+    const directCost = items.reduce((s, i) => s + (Number.isFinite(i.total) ? i.total : 0), 0);
+    const categories = Array.from(new Set(items.map((i) => i.category)));
+
+    let manDays = 0;
+    if (def.id === 'phase_substructure') {
+      const excVol = items
+        .filter((i) => i.category.toLowerCase().includes('excavat'))
+        .reduce((s, i) => s + i.quantity, 0);
+      const pccVol = items
+        .filter((i) => i.category.toLowerCase() === 'pcc')
+        .reduce((s, i) => s + i.quantity, 0);
+      manDays = Math.max(8, Math.ceil(excVol * 0.45 + pccVol * 0.9));
+    } else if (def.id === 'phase_rcc') {
+      manDays = Math.max(effectiveFloors * 14, rccTradeManDays);
+    } else if (def.id === 'phase_masonry') {
+      const extraArea = items
+        .filter((i) => !/brick|aac|masonry|plaster/i.test(i.category))
+        .reduce((s, i) => s + i.quantity, 0);
+      manDays = Math.max(effectiveFloors * 8, masonryTradeManDays + Math.ceil(extraArea * 0.25));
+    } else {
+      const mepItemsCount = items.filter((i) => !/floor/i.test(i.category)).length;
+      manDays = Math.max(10, finishingTradeManDays + mepItemsCount * Math.max(10, effectiveFloors * 6));
+    }
+
+    phaseRows.push({ def, categories, directCost, manDays });
+  }
+
+  if (phaseRows.length === 0) {
+    return {
+      phases: [],
+      monthlyCashflow: [],
+      totalWeeks: 0,
+      totalMonths: 0,
+      totalScheduledCost: 0,
+      peakMonthlyOutflow: 0,
+      avgMonthlyOutflow: 0,
+      totalManDays: 0,
+      crewSize,
+      workDaysPerMonth,
+    };
+  }
+
+  const workDaysPerWeek = workDaysPerMonth / 4.333;
+  const phases: ConstructionPhaseSchedule[] = [];
+  let subEnd = 0;
+  let rccStart = 0;
+  let rccEnd = 0;
+  let masStart = 0;
+  let masEnd = 0;
+
+  let runningCostAllocated = 0;
+
+  phaseRows.forEach((row, idx) => {
+    const isLast = idx === phaseRows.length - 1;
+    const assignedWorkers = Math.max(2, Math.round(crewSize * row.def.workerShare));
+    const rawWeeks = row.manDays / (assignedWorkers * workDaysPerWeek);
+    // Floor-slab cycle floor ensures multi-storey RCC projects aren't unrealistically compressed
+    const minPhaseWeeks = row.def.id === 'phase_rcc' ? Math.max(2, effectiveFloors * 1.5) : 2;
+    const durationWeeks = Math.max(minPhaseWeeks, round(rawWeeks, 1));
+
+    let startWeek = 0;
+    if (row.def.id === 'phase_substructure') {
+      startWeek = 0;
+      subEnd = durationWeeks;
+    } else if (row.def.id === 'phase_rcc') {
+      startWeek = subEnd > 0 ? round(subEnd * 0.65, 1) : 0;
+      rccStart = startWeek;
+      rccEnd = round(startWeek + durationWeeks, 1);
+    } else if (row.def.id === 'phase_masonry') {
+      startWeek = rccEnd > 0 ? round(rccStart + (rccEnd - rccStart) * 0.35, 1) : round(subEnd * 0.8, 1);
+      masStart = startWeek;
+      masEnd = round(startWeek + durationWeeks, 1);
+    } else {
+      startWeek =
+        masEnd > 0
+          ? round(masStart + (masEnd - masStart) * 0.45, 1)
+          : rccEnd > 0
+            ? round(rccStart + (rccEnd - rccStart) * 0.65, 1)
+            : round(subEnd * 0.85, 1);
+    }
+
+    const endWeek = round(startWeek + durationWeeks, 1);
+    const phaseCost = isLast
+      ? round(targetTotal - runningCostAllocated, 2)
+      : round(row.directCost * commercialFactor, 2);
+    runningCostAllocated = round(runningCostAllocated + phaseCost, 2);
+
+    phases.push({
+      id: row.def.id,
+      name: row.def.name,
+      categories: row.categories,
+      startWeek,
+      durationWeeks,
+      endWeek,
+      phaseCost,
+      costSharePct: targetTotal > 0 ? round((phaseCost / targetTotal) * 100, 1) : 0,
+      manDays: row.manDays,
+      assignedWorkers,
+      color: row.def.color,
+    });
+  });
+
+  const totalWeeks = round(Math.max(...phases.map((p) => p.endWeek)), 1);
+  const totalMonths = Math.max(1, Math.ceil(totalWeeks / 4.333));
+  const weeksPerMonth = totalWeeks / totalMonths;
+
+  const monthlyRaw: { planned: number; activePhases: string[] }[] = Array.from({ length: totalMonths }, () => ({
+    planned: 0,
+    activePhases: [],
+  }));
+
+  for (const phase of phases) {
+    if (phase.durationWeeks <= 0) continue;
+    for (let m = 0; m < totalMonths; m++) {
+      const mStart = m * weeksPerMonth;
+      const mEnd = (m + 1) * weeksPerMonth;
+      const overlap = Math.max(0, Math.min(phase.endWeek, mEnd) - Math.max(phase.startWeek, mStart));
+      if (overlap > 1e-6) {
+        monthlyRaw[m].planned += phase.phaseCost * (overlap / phase.durationWeeks);
+        monthlyRaw[m].activePhases.push(phase.name);
+      }
+    }
+  }
+
+  let cumulative = 0;
+  let lastNonZeroIdx = monthlyRaw.length - 1;
+  for (let i = monthlyRaw.length - 1; i >= 0; i--) {
+    if (monthlyRaw[i].planned > 0) {
+      lastNonZeroIdx = i;
+      break;
+    }
+  }
+
+  const roundedPlanned = monthlyRaw.map((row) => round(row.planned, 2));
+  const sumPlanned = roundedPlanned.reduce((s, v) => s + v, 0);
+  if (targetTotal > 0 && lastNonZeroIdx >= 0) {
+    roundedPlanned[lastNonZeroIdx] = round(roundedPlanned[lastNonZeroIdx] + (targetTotal - sumPlanned), 2);
+  }
+
+  const monthlyCashflow: ScheduleMonthPoint[] = roundedPlanned.map((plannedWorkCost, idx) => {
+    cumulative = round(cumulative + plannedWorkCost, 2);
+    return {
+      monthIndex: idx + 1,
+      monthLabel: formatMonthLabel(idx, config?.startMonthIso),
+      plannedWorkCost,
+      cumulativeCost: cumulative,
+      cumulativePercent: targetTotal > 0 ? round((cumulative / targetTotal) * 100, 1) : 0,
+      activePhases: monthlyRaw[idx].activePhases,
+    };
+  });
+
+  const peakMonthlyOutflow = monthlyCashflow.reduce((mx, m) => Math.max(mx, m.plannedWorkCost), 0);
+  const avgMonthlyOutflow = totalMonths > 0 ? round(targetTotal / totalMonths, 2) : 0;
+  const totalManDays = phases.reduce((s, p) => s + p.manDays, 0);
+
+  return {
+    phases,
+    monthlyCashflow,
+    totalWeeks,
+    totalMonths,
+    totalScheduledCost: round(targetTotal, 2),
+    peakMonthlyOutflow,
+    avgMonthlyOutflow,
+    totalManDays,
+    crewSize,
+    workDaysPerMonth,
+  };
+}
+
+// ============================================================
+// VENDOR RFQ BUILDER & MULTI-SUPPLIER QUOTE COMPARATOR
+// ============================================================
+
+export interface ProcurementOrderLine {
+  id: string;
+  label: string;
+  specification: string;
+  orderQuantity: number;
+  unit: string;
+}
+
+export interface VendorLineComparison {
+  item: ProcurementOrderLine;
+  bestSupplierId: string | null;
+  bestRate: number | null;
+  bestTotal: number;
+  spreadPct: number;
+}
+
+export interface VendorComparisonSummary {
+  lines: VendorLineComparison[];
+  vendorTotals: Record<string, { total: number; pricedCount: number; isComplete: boolean }>;
+  lowestCompleteVendorId: string | null;
+  optimalSplitTotal: number;
+  savingsVsHighest: number;
+}
+
+export function extractProcurementOrderLines(procurement: ProcurementSchedule): ProcurementOrderLine[] {
+  const matLines: ProcurementOrderLine[] = procurement.materials.map((m) => ({
+    id: m.id,
+    label: m.material,
+    specification: m.specification,
+    orderQuantity: m.orderQuantity,
+    unit: m.unit,
+  }));
+
+  const rebarLines: ProcurementOrderLine[] = procurement.rebarByDiameter.map((r) => ({
+    id: `rebar_${r.diameterMm}`,
+    label: `Fe500D Ø${r.diameterMm}mm TMT Bar`,
+    specification: `~${r.bundlesApprox} bundles (50kg) / ${r.lengthM}m est.`,
+    orderQuantity: r.weightMT,
+    unit: 'MT',
+  }));
+
+  return [...matLines, ...rebarLines];
+}
+
+/**
+ * Format a clean vendor Request For Quotation message suitable for WhatsApp, Email, or TXT download.
+ */
+export function buildVendorRFQText(params: {
+  projectName: string;
+  location: string;
+  procurement: ProcurementSchedule;
+  buyerFirm?: string;
+  batchFactor?: number;
+  deliveryWindow?: string;
+}): string {
+  const { projectName, location, procurement, buyerFirm, batchFactor = 1, deliveryWindow } = params;
+  const factor = batchFactor > 0 && batchFactor <= 1 ? batchFactor : 1;
+  const lines = extractProcurementOrderLines(procurement);
+  const scopeLabel = factor < 1 ? `${Math.round(factor * 100)}% Initial Mobilization Lot` : '100% Full Project Requirement';
+
+  const headerLines = [
+    `REQUEST FOR QUOTATION (MATERIAL RFQ)`,
+    `Buyer: ${buyerFirm?.trim() || 'BuildSense Contractor'}`,
+    `Project: ${projectName}`,
+    `Delivery Site: ${location || 'Site Address TBD'}`,
+    `Order Lot: ${scopeLabel}${deliveryWindow ? ` | Delivery Target: ${deliveryWindow}` : ''}`,
+    `Concrete Mix Spec: ${procurement.concreteGrade} | Masonry: ${procurement.masonryType === 'aac-block' ? 'AAC Blocks' : 'Clay Bricks'}`,
+    ``,
+    `MATERIAL QUANTITIES (incl. standard wastage):`,
+  ];
+
+  const bodyLines = lines.map((line, idx) => {
+    const qty = round(line.orderQuantity * factor, line.unit === 'MT' ? 2 : 0);
+    return `${idx + 1}. ${line.label} — ${qty.toLocaleString()} ${line.unit} (${line.specification})`;
+  });
+
+  return [
+    ...headerLines,
+    ...bodyLines,
+    ``,
+    `Please quote landed site rates (incl. loading/unloading & GST breakup), credit terms, and earliest dispatch schedule.`,
+  ].join('\n');
+}
+
+/**
+ * Compare up to N vendor unit rates across extracted procurement lines to identify
+ * lowest landed vendor and split-order savings.
+ */
+export function computeVendorComparison(
+  procurement: ProcurementSchedule,
+  quotes: VendorSupplierQuote[],
+): VendorComparisonSummary {
+  const orderLines = extractProcurementOrderLines(procurement);
+  const vendorTotals: Record<string, { total: number; pricedCount: number; isComplete: boolean }> = {};
+  quotes.forEach((q) => {
+    vendorTotals[q.id] = { total: 0, pricedCount: 0, isComplete: false };
+  });
+
+  let optimalSplitTotal = 0;
+
+  const lines: VendorLineComparison[] = orderLines.map((item) => {
+    let bestSupplierId: string | null = null;
+    let bestRate: number | null = null;
+    let worstRate: number | null = null;
+
+    quotes.forEach((q) => {
+      const rate = q.rates[item.id];
+      if (typeof rate === 'number' && Number.isFinite(rate) && rate > 0) {
+        const lineCost = round(item.orderQuantity * rate, 2);
+        vendorTotals[q.id].total = round(vendorTotals[q.id].total + lineCost, 2);
+        vendorTotals[q.id].pricedCount += 1;
+
+        if (bestRate === null || rate < bestRate) {
+          bestRate = rate;
+          bestSupplierId = q.id;
+        }
+        if (worstRate === null || rate > worstRate) {
+          worstRate = rate;
+        }
+      }
+    });
+
+    const bestTotal = bestRate !== null ? round(item.orderQuantity * bestRate, 2) : 0;
+    optimalSplitTotal = round(optimalSplitTotal + bestTotal, 2);
+    const spreadPct =
+      bestRate !== null && worstRate !== null && bestRate > 0
+        ? round(((worstRate - bestRate) / bestRate) * 100, 1)
+        : 0;
+
+    return {
+      item,
+      bestSupplierId,
+      bestRate,
+      bestTotal,
+      spreadPct,
+    };
+  });
+
+  const completeVendors = quotes.filter((q) => {
+    const info = vendorTotals[q.id];
+    const complete = orderLines.length > 0 && info.pricedCount === orderLines.length;
+    info.isComplete = complete;
+    return complete;
+  });
+
+  let lowestCompleteVendorId: string | null = null;
+  let lowestCompleteTotal = Infinity;
+  let highestCompleteTotal = 0;
+
+  const candidates = completeVendors.length > 0 ? completeVendors : quotes.filter((q) => vendorTotals[q.id].pricedCount > 0);
+  candidates.forEach((q) => {
+    const tot = vendorTotals[q.id].total;
+    if (tot < lowestCompleteTotal) {
+      lowestCompleteTotal = tot;
+      lowestCompleteVendorId = q.id;
+    }
+    if (tot > highestCompleteTotal) {
+      highestCompleteTotal = tot;
+    }
+  });
+
+  const savingsVsHighest =
+    candidates.length >= 2 && highestCompleteTotal > optimalSplitTotal
+      ? round(highestCompleteTotal - optimalSplitTotal, 2)
+      : 0;
+
+  return {
+    lines,
+    vendorTotals,
+    lowestCompleteVendorId,
+    optimalSplitTotal,
+    savingsVsHighest,
+  };
 }

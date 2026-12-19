@@ -422,6 +422,56 @@ export interface CommercialSummary {
   costPerSqFt: number;
 }
 
+export interface ExecutionScheduleConfig {
+  crewSize: number;
+  workDaysPerMonth: number;
+  startMonthIso?: string;
+}
+
+export interface ConstructionPhaseSchedule {
+  id: string;
+  name: string;
+  categories: string[];
+  startWeek: number;
+  durationWeeks: number;
+  endWeek: number;
+  phaseCost: number;
+  costSharePct: number;
+  manDays: number;
+  assignedWorkers: number;
+  color: string;
+}
+
+export interface ScheduleMonthPoint {
+  monthIndex: number;
+  monthLabel: string;
+  plannedWorkCost: number;
+  cumulativeCost: number;
+  cumulativePercent: number;
+  activePhases: string[];
+}
+
+export interface ConstructionScheduleSummary {
+  phases: ConstructionPhaseSchedule[];
+  monthlyCashflow: ScheduleMonthPoint[];
+  totalWeeks: number;
+  totalMonths: number;
+  totalScheduledCost: number;
+  peakMonthlyOutflow: number;
+  avgMonthlyOutflow: number;
+  totalManDays: number;
+  crewSize: number;
+  workDaysPerMonth: number;
+}
+
+export interface VendorSupplierQuote {
+  id: string;
+  supplierName: string;
+  contact?: string;
+  /** Map of ProcurementMaterialItem.id or rebar key ("rebar_16") -> quoted unit price */
+  rates: Record<string, number>;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -439,6 +489,8 @@ export interface Project {
   currencySymbol?: string;
   rateCardId?: string;
   commercial?: CommercialConfig;
+  scheduleConfig?: ExecutionScheduleConfig;
+  vendorQuotes?: VendorSupplierQuote[];
   timeline: string;
   status: 'Draft' | 'Analyzing' | 'Analyzed' | 'Confirmed' | 'Error';
   createdAt: Date;
