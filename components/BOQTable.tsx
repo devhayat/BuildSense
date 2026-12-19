@@ -4,7 +4,7 @@
  */
 import React, { useState } from 'react';
 import { BOQItem, CommercialConfig, CommercialSummary } from '../types';
-import { HelpCircle, ChevronRight, AlertTriangle, Ruler, Eye, Plus, Trash2, Calculator } from 'lucide-react';
+import { HelpCircle, ChevronRight, AlertTriangle, Ruler, Eye, Plus, Trash2, Calculator, FileSpreadsheet } from 'lucide-react';
 import { DemoDataBanner, DataSourceBadge } from './DemoDataBanner';
 
 interface BOQTableProps {
@@ -24,6 +24,7 @@ interface BOQTableProps {
     rate: number;
   }) => void;
   onDeleteCustomItem?: (itemId: string) => void;
+  onOpenImportModal?: () => void;
 }
 
 const CUSTOM_TRADE_PRESETS: { category: string; description: string; unit: string; defaultRateINR: number }[] = [
@@ -45,6 +46,7 @@ export const BOQTable: React.FC<BOQTableProps> = ({
   onUpdateCommercial,
   onAddCustomItem,
   onDeleteCustomItem,
+  onOpenImportModal,
 }) => {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [showCustomForm, setShowCustomForm] = useState(false);
@@ -93,6 +95,16 @@ export const BOQTable: React.FC<BOQTableProps> = ({
               <Eye size={13} />
               Click a row to highlight entities on the CAD canvas
             </span>
+          )}
+          {onOpenImportModal && (
+            <button
+              type="button"
+              onClick={onOpenImportModal}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-slate-200 hover:border-indigo-400 text-slate-700 text-[11px] font-black uppercase tracking-wider shadow-xs transition-colors"
+            >
+              <FileSpreadsheet size={13} className="text-indigo-600" />
+              Import Excel / CSV
+            </button>
           )}
           {onAddCustomItem && (
             <button
