@@ -6,6 +6,7 @@ import {
   ConcreteGrade,
   DrawingUnit,
   ElementClassification,
+  ExecutionScheduleConfig,
   ExtractedGeometry,
   MasonryType,
   PDFPageSummary,
@@ -14,6 +15,7 @@ import {
   RateCard,
   SteelDetail,
   StructuralScheduleEntry,
+  VendorSupplierQuote,
   WhatIfPatch,
 } from '../types';
 import {
@@ -43,12 +45,15 @@ import {
   AlertTriangle,
   SlidersHorizontal,
   Truck,
+  CalendarClock,
 } from 'lucide-react';
 import { BOQTable } from './BOQTable';
 import { ErrorDetector } from './ErrorDetector';
 import { WhatIfSimulator } from './WhatIfSimulator';
 import { CADViewer } from './CADViewer';
 import { ProcurementPanel } from './ProcurementPanel';
+import { ScheduleCashflowPanel } from './ScheduleCashflowPanel';
+import { ImportBOQModal } from './ImportBOQModal';
 import { geminiService, decodeBase64, decodeAudioData } from '../services/gemini';
 import { DEFAULT_RATE_CARDS, MOCK_BOQ, MOCK_STEEL_DETAILS, getRoleTheme } from '../constants';
 import { parseCADUpload, inspectPDFPages } from '../services/cadApi';
@@ -56,11 +61,13 @@ import { getScaleToMeters } from '../services/dxfParser';
 import { buildSampleResidentialDXF } from '../services/sampleDxf';
 import { AppSettings } from '../services/storage';
 import {
+  calculateConstructionSchedule,
   calculateMaterialProcurement,
   classifyLayerByRules,
   addManualTraceToGeometry,
   computeCommercialSummary,
   DEFAULT_COMMERCIAL_CONFIG,
+  DEFAULT_EXECUTION_SCHEDULE_CONFIG,
   DEFAULT_PAYMENT_MILESTONES,
   diffRevisions,
   generateFullTakeoff,
@@ -96,7 +103,7 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
   onUploadFileToCloud,
 }) => {
   const [activeSubTab, setActiveSubTab] = useState<
-    'boq' | 'procurement' | 'steel' | 'costs' | 'errors' | 'what-if' | 'diff'
+    'boq' | 'procurement' | 'schedule' | 'steel' | 'costs' | 'errors' | 'what-if' | 'diff'
   >('boq');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisPhase, setAnalysisPhase] = useState('');
@@ -108,6 +115,7 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
 
   const [isPlayingAudio, setIsPlayingAudio] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
+  const [showImportModal, setShowImportModal] = useState(false);
   const [showSteelManualModal, setShowSteelManualModal] = useState(false);
   const [showScheduleModal, setShowScheduleModal] = useState(false);
   const [newScheduleText, setNewScheduleText] = useState('');
@@ -267,6 +275,26 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
   const commercialSummary = useMemo(
     () => computeCommercialSummary(boqData, commercialConfig, activeGeometry, project.floors),
     [boqData, commercialConfig, activeGeometry, project.floors],
+  );
+
+  const scheduleConfig: ExecutionScheduleConfig = useMemo(
+    () => ({
+      ...DEFAULT_EXECUTION_SCHEDULE_CONFIG,
+      ...(project.scheduleConfig || {}),
+    }),
+    [project.scheduleConfig],
+  );
+
+  const constructionSchedule = useMemo(
+    () =>
+      calculateConstructionSchedule({
+        boq: boqData,
+        procurement: procurementSchedule,
+        floors: project.floors,
+        commercialSummary,
+        config: scheduleConfig,
+      }),
+    [boqData, procurementSchedule, project.floors, commercialSummary, scheduleConfig],
   );
 
   const costData = useMemo(() => {
@@ -719,6 +747,27 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
     syncBoqRevision(updatedBoq);
   };
 
+  const handleImportBOQItems = (
+    importedItems: BOQItem[],
+    mode: 'replace' | 'append',
+    sourceFilename: string,
+  ) => {
+    const baseItems =
+      mode === 'append' && !(project.isDemoData && (!project.boq || project.boq.length === 0))
+        ? boqData
+        : [];
+    const updatedBoq = [...baseItems, ...importedItems];
+    syncBoqRevision(updatedBoq, {
+      isDemoData: false,
+      status: 'Analyzed',
+      lastAnalyzedAt: new Date(),
+    });
+    const importedTotal = importedItems.reduce((s, i) => s + i.total, 0);
+    setAnalysisNotice(
+      `${mode === 'replace' ? 'Replaced' : 'Appended'} ${importedItems.length} tender item(s) from "${sourceFilename}" (${currencySymbol}${importedTotal.toLocaleString()}).`,
+    );
+  };
+
   const handleRateCardSwitch = (cardId: string) => {
     const cards = rateCards.length > 0 ? rateCards : DEFAULT_RATE_CARDS;
     const card = cards.find((c) => c.id === cardId);
@@ -1023,6 +1072,7 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
           procurementSchedule,
           commercialConfig,
           commercialSummary,
+          constructionSchedule,
         );
       } else if (format === 'pdf') {
         printProjectPDFReport(
@@ -1034,6 +1084,7 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
           procurementSchedule,
           commercialConfig,
           commercialSummary,
+          constructionSchedule,
         );
       } else if (format === 'csv') {
         exportProjectCSV(project, boqData, columns);
@@ -1310,7 +1361,8 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
           <div className="flex bg-slate-100 p-1.5 rounded-2xl w-full overflow-x-auto border border-slate-200 shadow-inner no-scrollbar gap-1">
             {[
               { id: 'boq', label: 'Takeoff BOQ', icon: <FileText size={16} /> },
-              { id: 'procurement', label: 'Procurement', icon: <Truck size={16} /> },
+              { id: 'procurement', label: 'Procurement & RFQ', icon: <Truck size={16} /> },
+              { id: 'schedule', label: 'Schedule & Cashflow', icon: <CalendarClock size={16} /> },
               { id: 'steel', label: `Steel BBS (${steelDetails.length})`, icon: <Package size={16} /> },
               { id: 'costs', label: 'Cost & Rates', icon: <PieChartIcon size={16} /> },
               { id: 'errors', label: `Audit (${errorsList.length})`, icon: <ShieldAlert size={16} /> },
@@ -1345,6 +1397,7 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
                 onUpdateCommercial={handleUpdateCommercial}
                 onAddCustomItem={handleAddCustomBoqItem}
                 onDeleteCustomItem={handleDeleteCustomBoqItem}
+                onOpenImportModal={() => setShowImportModal(true)}
               />
             )}
 
@@ -1353,8 +1406,29 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
                 procurement={procurementSchedule}
                 concreteGrade={concreteGrade}
                 masonryType={masonryType}
+                currencySymbol={currencySymbol}
+                projectName={project.name}
+                projectLocation={project.location}
+                buyerFirm={commercialConfig.firmName}
+                vendorQuotes={project.vendorQuotes}
+                onUpdateVendorQuotes={(quotes: VendorSupplierQuote[]) =>
+                  updateProject({ ...project, vendorQuotes: quotes })
+                }
                 onChangeGrade={(grade) => updateProject({ ...project, concreteGrade: grade })}
                 onChangeMasonry={(mType) => updateProject({ ...project, masonryType: mType })}
+              />
+            )}
+
+            {activeSubTab === 'schedule' && (
+              <ScheduleCashflowPanel
+                schedule={constructionSchedule}
+                config={scheduleConfig}
+                currencySymbol={currencySymbol}
+                onChangeConfig={(nextCfg) => updateProject({ ...project, scheduleConfig: nextCfg })}
+                onSyncTimeline={(timelineLabel) => {
+                  updateProject({ ...project, timeline: timelineLabel });
+                  setAnalysisNotice(`Updated project timeline to ${timelineLabel}.`);
+                }}
               />
             )}
 
@@ -1962,6 +2036,16 @@ export const ProjectDetails: React.FC<ProjectDetailsProps> = ({
           </div>
         </div>
       )}
+
+      {/* Client Excel/CSV BOQ Auto-Pricer Modal */}
+      <ImportBOQModal
+        isOpen={showImportModal}
+        onClose={() => setShowImportModal(false)}
+        activeRateCard={activeRateCard}
+        currencySymbol={currencySymbol}
+        hasExistingItems={!project.isDemoData && boqData.length > 0}
+        onConfirmImport={handleImportBOQItems}
+      />
 
       {/* Export Modal */}
       {showExportModal && (
